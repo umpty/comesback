@@ -75,6 +75,8 @@ pub(crate) enum Kind {
     Link,
     /// Devices, pipes and sockets.
     Special,
+    /// A file that is in the snapshot and cannot be restored by itself here.
+    Apart,
 }
 
 /// One name in a snapshot.
@@ -97,6 +99,8 @@ pub(crate) struct Listing {
     pub(crate) entries: Vec<Entry>,
     /// Position of every path in `entries`.
     pub(crate) positions: HashMap<Box<[u8]>, usize>,
+    /// Files with the same name in the list as another one.
+    twins: Vec<Entry>,
     pub(crate) problems: Vec<Remark>,
     /// Things worth knowing that are no problem.
     pub(crate) notes: Vec<Remark>,
@@ -109,10 +113,27 @@ pub(crate) struct Listing {
     pub(crate) safe: bool,
 }
 
+impl Twice {
+    fn is_unclear(self, path: &[u8]) -> bool {
+        matches!(self, Self::Unclear(mark) if path.windows(mark.len()).any(|part| part == mark.as_bytes()))
+    }
+}
+
+/// What it means when a list has a path twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Twice {
+    /// The last one counts, as in a tar archive.
+    LastWins,
+    /// Somebody made the list to deceive.
+    Refuse,
+    /// The same, unless the path has this in it: it stands for a byte that is
+    /// not UTF-8, so the names may be different ones.
+    Unclear(&'static str),
+}
+
 impl Listing {
-    /// Checks the paths of a list. When a path is there twice, the last one
-    /// counts if `last_wins`, as in a tar archive, and is refused otherwise.
-    pub(crate) fn new(raw: impl IntoIterator<Item = Entry>, last_wins: bool) -> Self {
+    /// Checks the paths of a list.
+    pub(crate) fn new(raw: impl IntoIterator<Item = Entry>, twice: Twice) -> Self {
         let mut listing = Self {
             complete: true,
             safe: true,
@@ -136,10 +157,22 @@ impl Listing {
                     slot.insert(position);
                     listing.entries.push(entry);
                 }
-                Slot::Occupied(slot) if last_wins => listing.entries[*slot.get()] = entry,
+                Slot::Occupied(slot) if twice == Twice::LastWins => {
+                    listing.entries[*slot.get()] = entry;
+                }
                 Slot::Occupied(slot) => {
-                    let both = [listing.entries[*slot.get()].kind, entry.kind];
-                    if both != [Kind::Directory; 2] {
+                    let first = &mut listing.entries[*slot.get()];
+                    if [first.kind, entry.kind] == [Kind::Directory; 2] {
+                        continue;
+                    }
+                    if twice.is_unclear(&entry.path) {
+                        if first.kind != Kind::Directory {
+                            first.kind = Kind::Apart;
+                        }
+                        if entry.kind == Kind::File {
+                            listing.twins.push(entry);
+                        }
+                    } else {
                         conflicts.insert(entry.path);
                     }
                 }
@@ -154,13 +187,44 @@ impl Listing {
                 refused.iter().map(Item::new),
             ));
         }
+        listing.name_unclear(twice);
         listing
+    }
+
+    /// Says which files cannot be told apart by their names.
+    fn name_unclear(&mut self, twice: Twice) {
+        let names: HashSet<&[u8]> = self.twins.iter().map(|entry| &*entry.path).collect();
+        let is_unclear = |entry: &&Entry| {
+            entry.kind == Kind::Apart && twice.is_unclear(&entry.path)
+                || names.contains(&*entry.path) && entry.kind == Kind::File
+        };
+        let unclear = self.entries.iter().filter(is_unclear).chain(&self.twins);
+        let items: Vec<Item> = unclear.map(|entry| Item::new(&entry.path)).collect();
+        if !items.is_empty() {
+            let message = "files that cannot be told apart, because their names are not UTF-8 and the same in the list";
+            self.notes
+                .push(Remark::about("unclear_names", message, items).lasting());
+        }
     }
 
     /// Refuses the paths that stand for two things, and what lies below them or
     /// below something that is not a directory: restoring it could follow a
     /// link.
     fn refuse_below(&mut self, conflicts: &HashSet<Box<[u8]>>, refused: &mut Vec<Box<[u8]>>) {
+        let is_apart = |parent: &[u8]| {
+            self.positions
+                .get(parent)
+                .is_some_and(|position| self.entries[*position].kind == Kind::Apart)
+        };
+        let apart: Vec<usize> = (0..self.entries.len())
+            .filter(|position| {
+                let entry = &self.entries[*position];
+                entry.kind == Kind::File && parents(&entry.path).any(is_apart)
+            })
+            .collect();
+        for position in apart {
+            self.entries[position].kind = Kind::Apart;
+        }
         let below: Vec<bool> = self
             .entries
             .iter()
@@ -169,7 +233,10 @@ impl Listing {
                     || parents(&entry.path).any(|parent| {
                         conflicts.contains(parent)
                             || self.positions.get(parent).is_some_and(|position| {
-                                self.entries[*position].kind != Kind::Directory
+                                !matches!(
+                                    self.entries[*position].kind,
+                                    Kind::Directory | Kind::Apart
+                                )
                             })
                     })
             })
@@ -207,8 +274,15 @@ impl Listing {
             .count() as u64
     }
 
-    pub(crate) fn bytes(&self) -> u64 {
-        total(self.files())
+    /// All files with their sizes, also the ones that cannot be restored by
+    /// themselves here.
+    pub(crate) fn all(&self) -> (u64, u64) {
+        let apart = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Apart);
+        let all = || self.files().chain(apart.clone()).chain(&self.twins);
+        (all().count() as u64, total(all()))
     }
 
     /// The topmost paths of the list, for tools that do not say what was
@@ -295,7 +369,7 @@ pub(crate) mod tests {
     fn refuses_paths_that_lead_outside() {
         let raw = ["../a", "b/../../c", "/d/..", "e\0f", "/g", "./h//i"]
             .map(|path| entry(path, Kind::File, 1));
-        let listing = Listing::new(raw, false);
+        let listing = Listing::new(raw, Twice::Refuse);
         assert_eq!(paths(&listing), ["g", "h/i"]);
         assert_eq!(listing.problems[0].count, 4);
         assert!(!listing.safe);
@@ -310,7 +384,7 @@ pub(crate) mod tests {
                 entry("a/link/x/passwd", Kind::File, 1),
                 entry("a/file", Kind::File, 1),
             ],
-            false,
+            Twice::Refuse,
         );
         assert_eq!(paths(&listing), ["a", "a/link", "a/file"]);
         assert_eq!(listing.problems[0].items, [Item::new("a/link/x/passwd")]);
@@ -328,10 +402,10 @@ pub(crate) mod tests {
             ]
         };
         let below = [entry("a/x", Kind::File, 1), entry("c", Kind::File, 1)];
-        let strict = Listing::new(raw().into_iter().chain(below), false);
+        let strict = Listing::new(raw().into_iter().chain(below), Twice::Refuse);
         assert_eq!(strict.problems[0].items, ["a", "b", "a/x"].map(Item::new));
         assert_eq!(paths(&strict), ["c"]);
-        let archive = Listing::new(raw(), true);
+        let archive = Listing::new(raw(), Twice::LastWins);
         assert_eq!(archive.problems, []);
         assert_eq!(archive.get(b"b").unwrap().size, 2);
         assert_eq!(archive.get(b"a").unwrap().kind, Kind::Link);
@@ -342,7 +416,7 @@ pub(crate) mod tests {
         let raw = ["home/ann", "home/ann/a", "etc", "etc/b/c"]
             .map(|path| entry(path, Kind::Directory, 0));
         assert_eq!(
-            Listing::new(raw, false).topmost(),
+            Listing::new(raw, Twice::Refuse).topmost(),
             [b"home/ann".to_vec(), b"etc".to_vec()]
         );
     }
@@ -373,5 +447,35 @@ pub(crate) mod tests {
             ["a", "b"]
         );
         assert_eq!(all[1].snapshots[0].id, "3");
+    }
+
+    #[test]
+    fn names_that_only_look_the_same_are_set_apart() {
+        let raw = || {
+            [
+                entry("a?", Kind::File, 1),
+                entry("a?", Kind::File, 2),
+                entry("b", Kind::File, 4),
+            ]
+        };
+        let listing = Listing::new(raw(), Twice::Unclear("?"));
+        assert_eq!(listing.problems, []);
+        assert_eq!(listing.files().count(), 1);
+        assert_eq!(listing.all(), (3, 7));
+        assert_eq!(
+            (listing.notes[0].kind, listing.notes[0].count),
+            ("unclear_names", 2)
+        );
+        assert_eq!(
+            Listing::new(raw(), Twice::Unclear("!")).problems[0].kind,
+            "unsafe_path"
+        );
+        let raw = [
+            entry("d?", Kind::File, 1),
+            entry("d?", Kind::Directory, 0),
+            entry("d?/x", Kind::File, 1),
+        ];
+        let listing = Listing::new(raw, Twice::Unclear("?"));
+        assert_eq!((listing.problems.len(), listing.all().0), (0, 2));
     }
 }

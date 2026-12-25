@@ -15,7 +15,7 @@ use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::Stop;
 use crate::compare::modified;
 use crate::remark::{Item, Remark};
-use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
+use crate::snapshot::{Entry, Kind, Listing, Snapshot, Twice, nanoseconds, series};
 use crate::tree::Tree;
 
 const SECOND: i64 = 1_000_000_000;
@@ -112,7 +112,7 @@ impl Source for Directory {
 
     fn list(&self, snapshot: &Snapshot, tools: &Tools) -> Result<Listing, Stop> {
         let (entries, unreadable) = walk(Path::new(&snapshot.handle), tools)?;
-        let mut listing = Listing::new(entries, false);
+        let mut listing = Listing::new(entries, Twice::Refuse);
         if !unreadable.is_empty() {
             listing.complete = false;
             listing.problems.push(Remark::about(

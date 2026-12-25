@@ -17,7 +17,7 @@ use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::Stop;
 use crate::compressed;
 use crate::remark::{Item, Remark};
-use crate::snapshot::{Entry, Kind, Listing, Snapshot, clean, series};
+use crate::snapshot::{Entry, Kind, Listing, Snapshot, Twice, clean, series};
 use crate::text;
 use crate::tree::Tree;
 
@@ -90,6 +90,11 @@ impl Tar {
             (wrong, unpacked) => wrong.or(unpacked),
         })
     }
+}
+
+/// Whether an archive is there to its end. The error says what is wrong.
+pub(crate) fn read_to_end(input: &mut dyn BufRead) -> io::Result<()> {
+    members(input, &mut |_| Ok(()))
 }
 
 /// Counts what was read.
@@ -202,7 +207,7 @@ impl Source for Tar {
             }
             if member.is_packed {
                 packed.push(Item::new(&member.path));
-                kind = Kind::Special;
+                kind = Kind::Apart;
             }
             if member.kind == EntryType::Link {
                 let target = member.link.as_deref().and_then(clean);
@@ -223,17 +228,18 @@ impl Source for Tar {
             });
             Ok(())
         })?;
-        let mut listing = Listing::new(raw, true);
+        let mut listing = Listing::new(raw, Twice::LastWins);
         if let Some(wrong) = wrong {
             listing.complete = false;
             listing.problems.push(Remark::new("unreadable_list", wrong));
         }
         if !packed.is_empty() {
-            listing.notes.push(Remark::about(
+            let remark = Remark::about(
                 "sparse",
                 "sparse files in the format of pax, which are not unpacked here",
                 packed,
-            ));
+            );
+            listing.notes.push(remark.lasting());
         }
         Ok(listing)
     }

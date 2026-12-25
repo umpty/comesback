@@ -80,11 +80,12 @@ With --json every series is one line:
                 are equal to the live one, changed or gone since, or alone,
                 compared with nothing
   full_restore  seconds, and measured, which is false for an estimate
-  coverage      files and bytes restored at least once in all runs, oldest, and
-                runs_left
+  coverage      files and bytes restored at least once in all runs, oldest,
+                runs_left, and falls_behind when more changes than is restored
   met           what was demanded and is so: kind and message
-  problems      kind, message, count, items with a name and a detail, of which
-                1000 are listed at most, and accept, the option that accepts it
+  problems      kind, message, count, accept, the option that accepts it, and
+                items, 1000 at most, with name, detail, and a pattern when the
+                name is none
   not_proven    the same for what nobody can tell after this run
 
 Examples:
@@ -220,7 +221,8 @@ struct CheckArguments {
     /// One line of JSON for every series
     #[arg(long)]
     json: bool,
-    /// Print nothing when everything is right
+    /// Print nothing when everything is right. What no later run can prove either
+    /// is told when it is new, and then once a week
     #[arg(long, short)]
     quiet: bool,
     /// Print up to 1000 names where there are five otherwise
@@ -494,7 +496,7 @@ fn tool_name(tool: Tool) -> &'static str {
 }
 
 fn answer(report: &Report, arguments: &CheckArguments) -> String {
-    if arguments.quiet && report.outcome == Outcome::Passed {
+    if arguments.quiet && report.outcome == Outcome::Passed && !report.tells_gaps {
         return String::new();
     }
     if arguments.json {

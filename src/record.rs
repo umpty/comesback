@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::children::Stop;
 use crate::report::Report;
@@ -30,17 +30,28 @@ CREATE TABLE series (
     name TEXT NOT NULL,
     files INTEGER,
     bytes INTEGER,
+    left_files INTEGER,
+    left_bytes INTEGER,
+    told TEXT,
+    told_time INTEGER,
     UNIQUE (tool, repository, name)
 ) STRICT;
 CREATE TABLE restored (
     series INTEGER NOT NULL REFERENCES series,
-    file BLOB NOT NULL,
+    path BLOB NOT NULL,
+    version BLOB NOT NULL,
     time INTEGER NOT NULL,
-    PRIMARY KEY (series, file)
+    PRIMARY KEY (series, path)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE failed (
     series INTEGER NOT NULL REFERENCES series,
     path BLOB NOT NULL,
+    PRIMARY KEY (series, path)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE missing (
+    series INTEGER NOT NULL REFERENCES series,
+    path BLOB NOT NULL,
+    snapshot BLOB NOT NULL,
     PRIMARY KEY (series, path)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE directory (
@@ -85,25 +96,54 @@ fn finish(hasher: &blake3::Hasher) -> Key {
 /// What is known about a series before a run.
 #[derive(Debug, Default)]
 pub(crate) struct Past {
-    /// When a version of a file was last restored, in seconds since 1970.
-    pub(crate) restored: HashMap<Key, i64>,
+    /// The version of every path that was last restored.
+    pub(crate) restored: HashMap<Key, Version>,
     /// Paths that did not come back in the last try.
     pub(crate) failed: HashSet<Key>,
+    /// Live paths that were not in the snapshot, and the first one that they
+    /// were missed in.
+    pub(crate) missing: HashMap<Key, Key>,
     pub(crate) size: Option<Size>,
+    /// Files and bytes that the last run left unproven.
+    pub(crate) left: Option<(u64, u64)>,
+    /// Kinds of lasting gaps that the user was told about, and when.
+    pub(crate) told: Option<(String, i64)>,
     /// Another number for every run.
     pub(crate) turn: u64,
+}
+
+/// One version of a file that came back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Version {
+    pub(crate) key: Key,
+    /// In seconds since 1970.
+    pub(crate) time: i64,
+}
+
+impl Past {
+    /// When this version of a file last came back.
+    pub(crate) fn proven(&self, entry: &Entry) -> Option<i64> {
+        let version = self.restored.get(&path_key(&entry.path))?;
+        (version.key == file_key(entry)).then_some(version.time)
+    }
 }
 
 /// What a run adds to what is known about a series.
 #[derive(Debug, Default)]
 pub(crate) struct Learned {
-    pub(crate) good: Vec<Key>,
-    pub(crate) good_paths: Vec<Key>,
+    /// Paths that came back, and the version.
+    pub(crate) good: Vec<(Key, Key)>,
     pub(crate) failed: Vec<Key>,
-    /// Versions of files that are no longer in the newest snapshot.
-    pub(crate) outdated: Vec<Key>,
+    /// Paths that failed before and are no longer in the snapshot.
+    pub(crate) resolved: Vec<Key>,
+    /// Paths that are no longer in the snapshot, or did not come back.
+    pub(crate) forgotten: Vec<Key>,
+    /// Set when the live files were searched.
+    pub(crate) missing: Option<Vec<(Key, Key)>>,
     /// Set when the snapshot is the measure for the next ones.
     pub(crate) size: Option<Size>,
+    pub(crate) left: Option<(u64, u64)>,
+    pub(crate) told: Option<(String, i64)>,
 }
 
 /// The file with all of it.
@@ -203,31 +243,41 @@ impl Record {
         self.with(|connection| {
             let found = connection
                 .query_row(
-                    "SELECT id, files, bytes FROM series WHERE tool = ? AND repository = ? AND name = ?",
+                    "SELECT id, files, bytes, left_files, left_bytes, told, told_time FROM series WHERE tool = ? AND repository = ? AND name = ?",
                     [tool, repository, series],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, pair(row, 1)?, pair(row, 3)?, row.get::<_, Option<String>>(5)?, row.get::<_, Option<i64>>(6)?)),
                 )
                 .optional()?;
-            let Some((id, files, bytes)) = found else {
+            let Some((id, size, left, told, told_time)) = found else {
                 return Ok(Past::default());
             };
             let last: Option<i64> = connection.query_row("SELECT max(id) FROM run WHERE series = ?", [id], |row| row.get(0))?;
-            let mut past = Past { turn: last.unwrap_or(0).cast_unsigned(), ..Past::default() };
-            let mut rows = connection.prepare("SELECT file, time FROM restored WHERE series = ?")?;
-            for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
-                let (key, time) = row?;
-                past.restored.insert(key, time);
+            let mut past = Past {
+                turn: last.unwrap_or(0).cast_unsigned(),
+                left,
+                told: told.zip(told_time),
+                ..Past::default()
+            };
+            let mut rows = connection.prepare("SELECT path, version, time FROM restored WHERE series = ?")?;
+            for row in rows.query_map([id], |row| Ok((row.get(0)?, Version { key: row.get(1)?, time: row.get(2)? })))? {
+                let (path, version) = row?;
+                past.restored.insert(path, version);
             }
             let mut rows = connection.prepare("SELECT path FROM failed WHERE series = ?")?;
             for key in rows.query_map([id], |row| row.get(0))? {
                 past.failed.insert(key?);
             }
-            if let (Some(files), Some(bytes)) = (files, bytes) {
-                let mut size = Size { files: files.cast_unsigned(), bytes: bytes.cast_unsigned(), ..Size::default() };
+            let mut rows = connection.prepare("SELECT path, snapshot FROM missing WHERE series = ?")?;
+            for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
+                let (path, snapshot) = row?;
+                past.missing.insert(path, snapshot);
+            }
+            if let Some((files, bytes)) = size {
+                let mut size = Size { files, bytes, ..Size::default() };
                 let mut rows = connection.prepare("SELECT path, files FROM directory WHERE series = ?")?;
-                for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))? {
-                    let (key, files) = row?;
-                    size.directories.insert(key, files.cast_unsigned());
+                for row in rows.query_map([id], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)))? {
+                    let (path, files) = row?;
+                    size.directories.insert(path.into(), files.cast_unsigned());
                 }
                 past.size = Some(size);
             }
@@ -280,8 +330,17 @@ impl Record {
     }
 }
 
+/// Two numbers that are there together or not at all.
+fn pair(row: &Row, first: usize) -> rusqlite::Result<Option<(u64, u64)>> {
+    let one: Option<i64> = row.get(first)?;
+    let other: Option<i64> = row.get(first + 1)?;
+    Ok(one
+        .zip(other)
+        .map(|(one, other)| (one.cast_unsigned(), other.cast_unsigned())))
+}
+
 fn learn(change: &Transaction, series: i64, time: i64, learned: &Learned) -> rusqlite::Result<()> {
-    let each = |statement: &str, keys: &[Key]| -> rusqlite::Result<()> {
+    let each = |statement: &str, keys: &mut dyn Iterator<Item = &Key>| -> rusqlite::Result<()> {
         let mut statement = change.prepare(statement)?;
         for key in keys {
             statement.execute(params![series, key])?;
@@ -289,21 +348,43 @@ fn learn(change: &Transaction, series: i64, time: i64, learned: &Learned) -> rus
         Ok(())
     };
     each(
-        "DELETE FROM restored WHERE series = ? AND file = ?",
-        &learned.outdated,
+        "DELETE FROM restored WHERE series = ? AND path = ?",
+        &mut learned.forgotten.iter(),
     )?;
+    let good = learned.good.iter().map(|(path, _)| path);
     each(
         "DELETE FROM failed WHERE series = ? AND path = ?",
-        &learned.good_paths,
+        &mut good.chain(&learned.resolved),
     )?;
     each(
         "INSERT INTO failed (series, path) VALUES (?, ?) ON CONFLICT DO NOTHING",
-        &learned.failed,
+        &mut learned.failed.iter(),
     )?;
-    let mut statement =
-        change.prepare("INSERT OR REPLACE INTO restored (series, file, time) VALUES (?, ?, ?)")?;
-    for key in &learned.good {
-        statement.execute(params![series, key, time])?;
+    let mut statement = change.prepare(
+        "INSERT OR REPLACE INTO restored (series, path, version, time) VALUES (?, ?, ?, ?)",
+    )?;
+    for (path, version) in &learned.good {
+        statement.execute(params![series, path, version, time])?;
+    }
+    if let Some(missing) = &learned.missing {
+        change.execute("DELETE FROM missing WHERE series = ?", [series])?;
+        let mut statement = change
+            .prepare("INSERT OR IGNORE INTO missing (series, path, snapshot) VALUES (?, ?, ?)")?;
+        for (path, snapshot) in missing {
+            statement.execute(params![series, path, snapshot])?;
+        }
+    }
+    if let Some((files, bytes)) = learned.left {
+        change.execute(
+            "UPDATE series SET left_files = ?, left_bytes = ? WHERE id = ?",
+            params![files.cast_signed(), bytes.cast_signed(), series],
+        )?;
+    }
+    if let Some((kinds, time)) = &learned.told {
+        change.execute(
+            "UPDATE series SET told = ?, told_time = ? WHERE id = ?",
+            params![kinds, time, series],
+        )?;
     }
     if let Some(size) = &learned.size {
         change.execute(
@@ -313,8 +394,8 @@ fn learn(change: &Transaction, series: i64, time: i64, learned: &Learned) -> rus
         change.execute("DELETE FROM directory WHERE series = ?", [series])?;
         let mut statement =
             change.prepare("INSERT INTO directory (series, path, files) VALUES (?, ?, ?)")?;
-        for (key, files) in &size.directories {
-            statement.execute(params![series, key, files.cast_signed()])?;
+        for (path, files) in &size.directories {
+            statement.execute(params![series, path, files.cast_signed()])?;
         }
     }
     Ok(())
@@ -364,20 +445,22 @@ mod tests {
         let size = Size {
             files: 5,
             bytes: 50,
-            directories: HashMap::from([(one, 20)]),
+            directories: HashMap::from([(Box::from(&b"home/ann"[..]), 20)]),
         };
         let mut record = Record::open(place.path()).unwrap();
         let learned = Learned {
-            good: vec![one, two],
+            good: vec![(one, two), (two, two)],
             failed: vec![one, two],
+            missing: Some(vec![(one, two)]),
             size: Some(size.clone()),
+            left: Some((7, 70)),
+            told: Some(("too_large".into(), 100)),
             ..Learned::default()
         };
         record.save(100, &report("a"), &learned).unwrap();
         let learned = Learned {
-            good: vec![one],
-            good_paths: vec![one],
-            outdated: vec![two],
+            good: vec![(one, one)],
+            forgotten: vec![two],
             ..Learned::default()
         };
         record.save(200, &report("a"), &learned).unwrap();
@@ -386,7 +469,14 @@ mod tests {
 
         let record = Record::open(place.path()).unwrap();
         let past = record.past("restic", "/srv/backup", "a").unwrap();
-        assert_eq!(past.restored, HashMap::from([(one, 200)]));
+        let version = Version {
+            key: one,
+            time: 200,
+        };
+        assert_eq!(past.restored, HashMap::from([(one, version)]));
+        assert_eq!(past.missing, HashMap::from([(one, two)]));
+        assert_eq!(past.left, Some((7, 70)));
+        assert_eq!(past.told, Some(("too_large".into(), 100)));
         assert_eq!(past.failed, HashSet::from([two]));
         assert_eq!(past.size, Some(size));
         assert!(

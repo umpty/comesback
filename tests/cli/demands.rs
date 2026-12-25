@@ -230,6 +230,11 @@ fn a_dump_has_to_load_into_a_new_server() {
             );
             place.write(&format!("live/{kind}-empty.sql"), "SELECT 1;\n");
         }
+        // Cut before the second table of a dump without comments, and at the
+        // start of the second dump of two.
+        let bare = "CREATE TABLE one (id int);\nINSERT INTO one VALUES (1);\n";
+        place.write("live/bare.sql", bare);
+        place.write("live/two.sql", format!("{MARIADB}{}", &MARIADB[..22]));
         let status = Command::new("gzip")
             .arg("-k")
             .arg(place.path("live/postgres.sql"))
@@ -258,9 +263,73 @@ fn a_dump_has_to_load_into_a_new_server() {
             );
         }
     }
+    let load = |name: &str| check(&place, &["--load", &format!("mariadb:11={name}")]);
+    let answer = load("bare.sql");
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(
+        message(&answer, "dump_end", "not_proven").split(',').next(),
+        Some("dumps without a line that marks their end")
+    );
+    let answer = load("two.sql");
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(message(&answer, "load", "problems").contains("2 dumps begin in it, and 1 ends"));
     let answer = check(&place, &["--load", "postgres:0.0=postgres.sql"]);
     assert_eq!(answer.code, Some(3), "{answer:?}");
     assert!(message(&answer, "stopped", "problems").contains("postgres:0.0 cannot be used"));
+}
+
+/// Makes a dump of 5000 rows in this format of `pg_dump`.
+fn real_dump(format: &str) -> Vec<u8> {
+    let script = format!(
+        "docker-entrypoint.sh postgres > /dev/null 2>&1 & until pg_isready -q -h 127.0.0.1; do sleep 0.2; done
+         psql -q -U postgres -c 'CREATE TABLE t AS SELECT md5(i::text) FROM generate_series(1, 5000) i' && pg_dump -U postgres {format} && kill %1"
+    );
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--env",
+            "POSTGRES_HOST_AUTH_METHOD=trust",
+        ])
+        .args(["--entrypoint", "sh", "postgres:16-alpine", "-c", &script])
+        .output()
+        .expect("docker is there");
+    assert!(
+        output.stdout.len() > 50_000,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn archives_of_pg_dump_that_were_cut_off_fail() {
+    if !has_containers() {
+        return;
+    }
+    let place = backed_up(|place| {
+        for (name, format) in [("tar", "-Ft"), ("custom", "-Fc")] {
+            let dump = real_dump(format);
+            place.write(&format!("live/{name}"), &dump);
+            place.write(&format!("live/{name}-half"), &dump[..dump.len() / 2]);
+        }
+        let tar = fs::read(place.path("live/tar")).expect("a dump");
+        place.write("live/tar-end", &tar[..tar.len() - 1000]);
+    });
+    let load = |name: &str| check(&place, &["--load", &format!("postgres:16-alpine={name}")]);
+    for name in ["tar", "custom"] {
+        let answer = load(name);
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        assert!(message(&answer, "load", "met").contains("1 table, 5000 rows"));
+        assert!(!answer.has("dump_end", "not_proven"));
+    }
+    for name in ["tar-half", "tar-end", "custom-half"] {
+        let answer = load(name);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert!(answer.has("load", "problems"), "{answer:?}");
+    }
 }
 
 #[test]

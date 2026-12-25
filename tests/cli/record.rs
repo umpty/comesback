@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::common::{Answer, Place, answer, by_size, flip};
+use crate::common::{Answer, Place, answer, by_size, flip, noise};
 
 fn backed_up() -> (Place, String) {
     let place = Place::new();
@@ -216,7 +216,7 @@ fn history_shows_earlier_runs() {
     assert_eq!(lines.len(), 3, "{text}");
     assert!(
         lines[0].contains("  passed  ")
-            && lines[0].ends_with("49 files restored, 100% in all runs"),
+            && lines[0].ends_with("49 files restored, 100% came back at least once"),
         "{text}"
     );
     assert!(
@@ -250,4 +250,159 @@ fn a_run_that_cannot_remember_does_not_pass() {
         .output()
         .expect("it starts");
     assert!(String::from_utf8_lossy(&without_home.stderr).contains("--state"));
+}
+
+#[test]
+fn a_directory_that_is_no_longer_backed_up_is_missed_without_live_files() {
+    let (place, repository) = backed_up();
+    let keep = ["--no-live"];
+    assert_eq!(check(&place, &repository, &keep).code, Some(0));
+    let (live, docs) = (place.path("live"), place.path("live/docs"));
+    for number in 0..40 {
+        place.write(&format!("live/more/{number}"), "x");
+    }
+    let arguments = [
+        "--quiet",
+        "--repo",
+        &repository,
+        "backup",
+        text(&live),
+        "--exclude",
+        text(&docs),
+    ];
+    place.tool("restic", &arguments);
+    for _ in 0..2 {
+        let answer = check(&place, &repository, &keep);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert!(
+            !answer.has("shrunk", "problems"),
+            "it is not half of all: {answer:?}"
+        );
+        let lost = answer.remark("lost", "problems").expect("it is missed");
+        assert_eq!(
+            format!("/{}", lost["items"][0]["name"].as_str().expect("a path")),
+            text(&docs)
+        );
+    }
+    let answer = check(&place, &repository, &["--no-live", "--accept-smaller"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(check(&place, &repository, &keep).code, Some(0));
+}
+
+#[test]
+fn a_directory_that_was_removed_is_named_and_no_problem() {
+    let (place, repository) = backed_up();
+    assert_eq!(check(&place, &repository, &[]).code, Some(0));
+    fs::remove_dir_all(place.path("live/docs")).expect("it is there");
+    backup(&place, &repository);
+    let answer = check(&place, &repository, &[]);
+    assert!(answer.has("removed", "not_proven"), "{answer:?}");
+    assert!(!answer.has("lost", "problems") && !answer.has("emptied", "problems"));
+}
+
+#[test]
+fn a_file_that_always_changes_and_is_never_backed_up_is_missed() {
+    let place = Place::new();
+    place.fill();
+    let repository = place.path("repository").to_str().expect("UTF-8").to_owned();
+    place.tool("restic", &["init", "--quiet", "--repo", &repository]);
+    let live = place.path("live");
+    let night = |number: u32| {
+        let arguments = [
+            "--quiet",
+            "--repo",
+            &repository,
+            "backup",
+            text(&live),
+            "--exclude",
+            "*.db",
+        ];
+        place.tool("restic", &arguments);
+        // One is written in place, and one is replaced.
+        let content = format!("night {number}");
+        place.write("live/in-place.db", &content);
+        let new = place.write("live/new", &content);
+        fs::rename(new, live.join("replaced.db")).expect("one disk");
+        check(&place, &repository, &[])
+    };
+    let first = night(1);
+    assert_eq!(first.code, Some(0), "both may be new: {first:?}");
+    assert_eq!(
+        check(&place, &repository, &[]).code,
+        Some(0),
+        "the same snapshot says nothing new"
+    );
+    for number in 2..4 {
+        let answer = night(number);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert_eq!(
+            answer
+                .remark("missing_again", "problems")
+                .expect("they are missed")["count"],
+            2
+        );
+    }
+    assert_eq!(
+        check(&place, &repository, &["--expect-missing", "**/*.db"]).code,
+        Some(0)
+    );
+}
+
+#[test]
+fn large_files_get_their_turn_and_what_waits_is_named() {
+    let place = Place::new();
+    let repository = place.path("repository").to_str().expect("UTF-8").to_owned();
+    place.tool("restic", &["init", "--quiet", "--repo", &repository]);
+    let limits = ["--no-live", "--max-size", "1000000", "--max-files", "8"];
+    let night = |number: u8| {
+        for file in 0..30_usize {
+            let content: Vec<u8> = noise(100_000 + file)
+                .iter()
+                .map(|byte| byte ^ number)
+                .collect();
+            place.write(&format!("live/small{file}"), content);
+        }
+        place.write("live/dump", noise(950_000 + usize::from(number)));
+        backup(&place, &repository);
+        check(&place, &repository, &limits)
+    };
+    let first = night(1);
+    assert_eq!(first.json()["restored"]["bytes"], 950_001, "{first:?}");
+    let waits = first
+        .remark("never_restored", "not_proven")
+        .expect("they are named");
+    assert_eq!(waits["count"], 30);
+    assert!(
+        waits["items"][0]["name"]
+            .as_str()
+            .expect("a path")
+            .ends_with("live/small29")
+    );
+    assert!(first.json()["coverage"]["runs_left"].is_u64());
+    let second = night(2);
+    assert_eq!(
+        second.json()["coverage"]["runs_left"],
+        serde_json::Value::Null,
+        "{second:?}"
+    );
+    assert_eq!(second.json()["coverage"]["falls_behind"], true);
+    assert!(second.has("falls_behind", "not_proven"));
+}
+
+#[test]
+fn quiet_tells_a_lasting_gap_once() {
+    let (place, repository) = backed_up();
+    let arguments = ["restic", &repository, "--quiet", "--max-size", "1M"];
+    let first = place.check(&arguments);
+    assert_eq!(first.code, Some(0), "{first:?}");
+    assert!(
+        first.text.starts_with("passed") && first.text.contains("live/large"),
+        "{first:?}"
+    );
+    let second = place.check(&arguments);
+    assert_eq!((second.code, second.text.as_str()), (Some(0), ""));
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("UTF-8")
 }

@@ -102,6 +102,7 @@ impl Pattern {
 
     /// For every length, whether that much of the text matches.
     fn lengths(&self, text: &[u8]) -> Vec<bool> {
+        let begins = beginnings(text);
         let mut reached = vec![false; text.len() + 1];
         reached[0] = true;
         for part in &self.parts {
@@ -113,8 +114,7 @@ impl Pattern {
                 reached[index + 1] = match part {
                     Part::Byte(wanted) => before && byte == wanted,
                     Part::One => {
-                        before && *byte != b'/' && !is_continuation(*byte)
-                            || reached[index] && is_continuation(*byte)
+                        before && *byte != b'/' && begins[index] || reached[index] && !begins[index]
                     }
                     Part::Name => {
                         open = open && *byte != b'/' || here;
@@ -132,25 +132,41 @@ impl Pattern {
     }
 }
 
-fn is_continuation(byte: u8) -> bool {
-    byte & 0b1100_0000 == 0b1000_0000
+/// For every byte, whether a character begins there. A byte that is not UTF-8
+/// counts as one.
+fn beginnings(text: &[u8]) -> Vec<bool> {
+    let mut begins = Vec::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            begins.extend((0..character.len_utf8()).map(|byte| byte == 0));
+        }
+        begins.extend(chunk.invalid().iter().map(|_| true));
+    }
+    begins
 }
 
-/// Writes a path as a pattern that matches exactly it, ready to be pasted into
-/// a shell.
-pub(crate) fn quoted(path: &[u8]) -> String {
-    let mut pattern = String::new();
-    for character in text::escape(path).chars() {
-        if matches!(character, '*' | '?') {
-            pattern.push('\\');
+/// Writes a path as a pattern that matches it. A question mark stands for what
+/// cannot be written.
+pub(crate) fn of(path: &[u8]) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for chunk in path.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '*' | '?' | '\\' => pattern.extend(['\\', character]),
+                character if text::is_unsafe(character) => pattern.push('?'),
+                character => pattern.push(character),
+            }
         }
-        pattern.push(character);
+        pattern.extend(chunk.invalid().iter().map(|_| '?'));
     }
-    let plain = pattern
-        .chars()
-        .all(|character| character.is_alphanumeric() || "/._-+,:@%".contains(character));
-    if plain {
-        pattern
+    pattern
+}
+
+/// Makes a pattern ready to be pasted into a shell.
+pub(crate) fn quoted(pattern: &str) -> String {
+    let is_plain = |character: char| character.is_alphanumeric() || "/._-+,:@%".contains(character);
+    if pattern.chars().all(is_plain) {
+        pattern.to_owned()
     } else {
         format!("'{}'", pattern.replace('\'', r"'\''"))
     }
@@ -206,6 +222,7 @@ mod tests {
 
     #[test]
     fn quoted_paths_match_themselves() {
+        let quoted = |path: &[u8]| quoted(&of(path));
         assert_eq!(quoted(b"/srv/data"), "/srv/data");
         assert_eq!(quoted(b"/srv/my *files"), r"'/srv/my \*files'");
         assert_eq!(quoted(b"/it's"), r"'/it'\''s'");

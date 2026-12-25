@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::{pattern, text};
+
 /// Items kept with one remark. The count is always exact.
 const MAX_ITEMS: usize = 1000;
 
@@ -16,6 +18,9 @@ pub(crate) struct Remark {
     /// The option that accepts it from now on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) accept: Option<&'static str>,
+    /// Whether the next runs cannot prove it either, unless somebody acts.
+    #[serde(skip)]
+    pub(crate) is_lasting: bool,
 }
 
 /// One path, or one name of something else.
@@ -25,13 +30,18 @@ pub(crate) struct Item {
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) detail: Option<String>,
+    /// A pattern for the name, when the name itself is none that matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pattern: Option<String>,
 }
 
 impl Item {
     pub(crate) fn new(name: impl AsRef<[u8]>) -> Self {
+        let name = name.as_ref();
         Self {
-            name: String::from_utf8_lossy(name.as_ref()).into_owned(),
+            name: text::replaced(name, "\u{fffd}").into_owned(),
             detail: None,
+            pattern: Some(pattern::of(name)).filter(|pattern| pattern.as_bytes() != name),
         }
     }
 
@@ -49,6 +59,7 @@ impl Remark {
             count: 1,
             items: Vec::new(),
             accept: None,
+            is_lasting: false,
         }
     }
 
@@ -73,6 +84,11 @@ impl Remark {
 
     pub(crate) fn accepted_by(mut self, option: &'static str) -> Self {
         self.accept = Some(option);
+        self
+    }
+
+    pub(crate) fn lasting(mut self) -> Self {
+        self.is_lasting = true;
         self
     }
 

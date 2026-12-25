@@ -43,6 +43,9 @@ pub(crate) struct Report {
     pub(crate) met: Vec<Met>,
     pub(crate) problems: Vec<Remark>,
     pub(crate) not_proven: Vec<Remark>,
+    /// Whether the user should hear about gaps though all is right.
+    #[serde(skip)]
+    pub(crate) tells_gaps: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +90,8 @@ pub(crate) struct Coverage {
     pub(crate) oldest: Option<String>,
     /// Runs like this one until nothing is left.
     pub(crate) runs_left: Option<u64>,
+    /// Whether files change faster than runs restore them.
+    pub(crate) falls_behind: bool,
 }
 
 impl Report {
@@ -116,6 +121,7 @@ impl Report {
             met: Vec::new(),
             problems: Vec::new(),
             not_proven: Vec::new(),
+            tells_gaps: false,
         }
     }
 
@@ -181,7 +187,7 @@ impl Report {
             );
         }
         if let (Some(coverage), Some(snapshot)) = (&self.coverage, &self.snapshot) {
-            line(&mut text, "in all runs", &coverage.text(snapshot));
+            line(&mut text, "at least once", &coverage.text(snapshot));
         }
         remarks(&mut text, "not proven", &self.not_proven, all_items);
         text
@@ -226,12 +232,12 @@ impl Report {
 impl Coverage {
     fn text(&self, snapshot: &SnapshotReport) -> String {
         let mut text = format!(
-            "{}% of the files, {}% of the data",
+            "{}% of the files, {}% of the data came back",
             text::percent(self.files, snapshot.files),
             text::percent(self.bytes, snapshot.bytes)
         );
         if let Some(day) = self.oldest.as_ref().and_then(|time| time.get(..10)) {
-            let _ = write!(text, ", since {day}");
+            let _ = write!(text, ", the longest ago on {day}");
         }
         if let Some(runs) = self.runs_left {
             let runs = text::count(runs, "more run", "more runs");
@@ -257,7 +263,9 @@ fn remarks(text: &mut String, label: &str, remarks: &[Remark], all_items: bool) 
         };
         for item in remark.items.iter().take(shown) {
             let name = match remark.accept {
-                Some(option) if option.ends_with(PASTED) => quoted(item.name.as_bytes()),
+                Some(option) if option.ends_with(PASTED) => {
+                    quoted(item.pattern.as_ref().unwrap_or(&item.name))
+                }
                 _ => text::escape(item.name.as_bytes()),
             };
             match &item.detail {

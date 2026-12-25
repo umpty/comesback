@@ -13,7 +13,7 @@ use crate::check::CLOCK_DIFFERENCE;
 use crate::children::{Call, Children, Stop};
 use crate::database::{self, Database};
 use crate::pattern::Pattern;
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, Listing};
 use crate::text;
 use crate::tree::Tree;
@@ -120,6 +120,14 @@ pub(crate) struct Met {
     pub(crate) message: String,
 }
 
+/// What became of all demands.
+#[derive(Debug)]
+pub(crate) struct Verified {
+    pub(crate) met: Vec<Met>,
+    pub(crate) problems: Vec<Remark>,
+    pub(crate) not_proven: Vec<Remark>,
+}
+
 /// The files that the demands need, and what is wrong already before a
 /// restore.
 #[derive(Debug, Default)]
@@ -203,8 +211,8 @@ impl<'a> Selected<'a> {
         is_good: &dyn Fn(&Entry) -> bool,
         children: &Children,
         phase: &dyn Fn(&str),
-    ) -> Result<(Vec<Met>, Vec<Remark>), Stop> {
-        let (mut met, mut problems) = (Vec::new(), Vec::new());
+    ) -> Result<Verified, Stop> {
+        let (mut met, mut problems, mut endless) = (Vec::new(), Vec::new(), Vec::new());
         for entry in self.required.iter().filter(|entry| is_good(entry)) {
             let message = format!(
                 "{} is there, {}",
@@ -231,10 +239,16 @@ impl<'a> Selected<'a> {
                 .map_err(Stop::io(format!("cannot open {name}")))?;
             let path = place.join(OsStr::from_bytes(&entry.path));
             match database::load(&load.database, found, &path, children)? {
-                Ok(loaded) => met.push(Met {
-                    kind: "load",
-                    message: format!("{name} loads into {}: {loaded}", load.database),
-                }),
+                Ok(loaded) => {
+                    let content = loaded.content;
+                    met.push(Met {
+                        kind: "load",
+                        message: format!("{name} loads into {}: {content}", load.database),
+                    });
+                    if !loaded.has_end {
+                        endless.push(Item::new(&entry.path));
+                    }
+                }
                 Err(reason) => problems.push(Remark::new(
                     "load",
                     format!("{name} does not load into {}: {reason}", load.database),
@@ -254,7 +268,14 @@ impl<'a> Selected<'a> {
                 }
             }
         }
-        Ok((met, problems))
+        let message = "dumps without a line that marks their end, so nobody can tell whether they were cut off";
+        let is_told = !endless.is_empty();
+        let endless = Remark::about("dump_end", message, endless).lasting();
+        Ok(Verified {
+            met,
+            problems,
+            not_proven: is_told.then_some(endless).into_iter().collect(),
+        })
     }
 }
 
@@ -274,8 +295,8 @@ fn run(command: &str, place: &Path, children: &Children) -> Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::Kind;
     use crate::snapshot::tests::entry;
+    use crate::snapshot::{Kind, Twice};
 
     #[test]
     fn reads_what_is_required() {
@@ -310,7 +331,7 @@ mod tests {
                 file("app.db", 9, 0),
                 file("app.db-wal", 9, 0),
             ],
-            false,
+            Twice::Refuse,
         );
         let messages = |demands: &Demands| -> Vec<String> {
             demands
