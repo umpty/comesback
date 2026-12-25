@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::{Place, by_size, fingerprint, flip};
+use crate::common::{Fingerprint, Place, by_size, flip};
 
 fn backed_up() -> (Place, PathBuf, String) {
     let place = Place::new();
@@ -30,7 +30,7 @@ fn tree_pack(repository: &std::path::Path) -> PathBuf {
 #[test]
 fn restores_everything_and_changes_nothing() {
     let (place, repository, name) = backed_up();
-    let before = fingerprint(&repository);
+    let before = Fingerprint::of(&repository);
     let answer = place.check_json(&["restic", &name, "--everything"]);
     assert_eq!(answer.code, Some(0), "{answer:?}");
     let report = answer.json();
@@ -44,14 +44,14 @@ fn restores_everything_and_changes_nothing() {
             .expect("the link is named")["count"],
         1
     );
-    assert_eq!(fingerprint(&repository), before);
+    before.assert_unchanged();
     assert!(place.is_clean());
 }
 
 #[test]
 fn a_seed_picks_the_same_files_with_awkward_names() {
     let (place, repository, name) = backed_up();
-    let before = fingerprint(&repository);
+    let before = Fingerprint::of(&repository);
     let arguments = [
         "restic",
         &name,
@@ -74,7 +74,7 @@ fn a_seed_picks_the_same_files_with_awkward_names() {
             .expect("the rest is named")["count"],
         19
     );
-    assert_eq!(fingerprint(&repository), before);
+    before.assert_unchanged();
 }
 
 #[test]

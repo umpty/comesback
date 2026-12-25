@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::common::{Place, answer, by_size, fingerprint, flip};
+use crate::common::{Fingerprint, Place, answer, by_size, flip};
 
 /// The tests stay out of the keyring of whoever runs them.
 const NO_KEYRING: &str = if cfg!(target_os = "macos") {
@@ -30,6 +30,16 @@ fn connected() -> (Place, PathBuf) {
     (place, repository)
 }
 
+/// Where Kopia keeps the connection of the user.
+fn configuration(place: &Place) -> PathBuf {
+    let directory = if cfg!(target_os = "macos") {
+        "home/Library/Application Support/kopia"
+    } else {
+        "home/.config/kopia"
+    };
+    place.path(directory).join("repository.config")
+}
+
 fn snapshot(place: &Place, path: &str) {
     place.tool(
         "kopia",
@@ -52,16 +62,18 @@ fn backed_up() -> (Place, PathBuf) {
 #[test]
 fn restores_everything_and_changes_nothing() {
     let (place, repository) = backed_up();
-    let before = (fingerprint(&repository), fingerprint(&place.path("home")));
+    let configuration = configuration(&place);
+    let directories = [
+        repository.as_path(),
+        configuration.parent().expect("a parent"),
+    ];
+    let before = directories.map(Fingerprint::of);
     for arguments in [&["--everything"][..], &["--max-files", "1000"]] {
         let answer = place.check_json(&[&["kopia"], arguments].concat());
         assert_eq!(answer.code, Some(0), "{answer:?}");
         assert_eq!(answer.json()["restored"]["equal"], 49, "{answer:?}");
     }
-    assert_eq!(
-        (fingerprint(&repository), fingerprint(&place.path("home"))),
-        before
-    );
+    before.iter().for_each(Fingerprint::assert_unchanged);
     assert!(place.is_clean());
 }
 
@@ -101,12 +113,7 @@ fn the_cache_of_this_machine_does_not_hide_damage() {
 #[test]
 fn the_password_comes_from_where_kopia_has_it() {
     let (place, _) = backed_up();
-    let configuration = if cfg!(target_os = "macos") {
-        "home/Library/Application Support/kopia"
-    } else {
-        "home/.config/kopia"
-    };
-    let configuration = place.path(configuration).join("repository.config");
+    let configuration = configuration(&place);
     let password = configuration.with_extension("config.kopia-password");
     assert!(password.exists());
     let named = place.check(&["kopia", configuration.to_str().expect("UTF-8")]);

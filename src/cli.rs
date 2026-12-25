@@ -1,6 +1,6 @@
 //! The command line: arguments in, an answer and an exit code out.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,13 @@ use jiff::Timestamp;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::check::{Check, LiveFiles, Options};
+use crate::check::{Amount, Check, LiveFiles, Options};
 use crate::children::{self, Children, Stop};
-use crate::choose::Limits;
+use crate::choose::{First, Limits};
 use crate::guard::{self, Guard, random};
+use crate::history;
 use crate::pattern::Pattern;
+use crate::record::{self, Record};
 use crate::report::{Outcome, Report};
 use crate::source::Source;
 use crate::source::borg::Borg;
@@ -50,6 +52,10 @@ const CHECK_HELP: &str = "\
 Example:
   comesback check restic /srv/backup --max-age 1d";
 
+const HISTORY_HELP: &str = "\
+Example:
+  comesback history --limit 5";
+
 /// Proves that a backup can be restored, by restoring it and checking the result
 #[derive(Debug, Parser)]
 #[command(name = "comesback", version, after_help = HELP)]
@@ -63,6 +69,9 @@ enum Command {
     /// Restore from the newest snapshot and check the result
     #[command(after_help = CHECK_HELP)]
     Check(Box<CheckArguments>),
+    /// Show the results of earlier runs
+    #[command(after_help = HISTORY_HELP)]
+    History(HistoryArguments),
     /// Print the completion script for a shell
     Completions { shell: clap_complete::Shell },
     /// Print the manual page of the program or of one command
@@ -72,6 +81,7 @@ enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Page {
     Check,
+    History,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -129,6 +139,13 @@ struct CheckArguments {
     /// Do not check these series
     #[arg(long, value_name = "SERIES", value_parser = Pattern::series)]
     skip: Vec<Pattern>,
+    /// Take a snapshot that lost half of its files, or all files of a directory,
+    /// as the new normal
+    #[arg(long)]
+    accept_smaller: bool,
+    /// Where the record of earlier runs is
+    #[arg(long, value_name = "DIRECTORY")]
+    state: Option<PathBuf>,
     /// Where to restore to, below a new directory. TMPDIR or /var/tmp otherwise
     #[arg(long, value_name = "DIRECTORY")]
     temporary: Option<PathBuf>,
@@ -150,6 +167,19 @@ struct CheckArguments {
     /// Colour the output
     #[arg(long, value_name = "WHEN", default_value = "auto")]
     color: Colour,
+}
+
+#[derive(Debug, Args)]
+struct HistoryArguments {
+    /// Runs to show, the newest last
+    #[arg(long, value_name = "NUMBER", default_value = "20", value_parser = clap::value_parser!(u32).range(1..))]
+    limit: u32,
+    /// Where the record of earlier runs is
+    #[arg(long, value_name = "DIRECTORY")]
+    state: Option<PathBuf>,
+    /// One line of JSON for every run
+    #[arg(long)]
+    json: bool,
 }
 
 /// Runs the program with the arguments of the process.
@@ -174,6 +204,7 @@ pub fn main() -> ExitCode {
     };
     match cli.command {
         Command::Check(arguments) => check(&arguments),
+        Command::History(arguments) => show_history(&arguments),
         Command::Completions { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "comesback", &mut script);
@@ -188,6 +219,7 @@ fn man(page: Option<Page>) -> ExitCode {
     program.build();
     let name = page.map(|page| match page {
         Page::Check => "check",
+        Page::History => "history",
     });
     let command = name
         .and_then(|name| program.find_subcommand(name))
@@ -216,7 +248,53 @@ fn complain(message: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn check(arguments: &CheckArguments) -> ExitCode {
+fn state(given: Option<&PathBuf>) -> Result<PathBuf, Stop> {
+    given
+        .cloned()
+        .or_else(record::default_directory)
+        .ok_or_else(|| {
+            Stop::Failed("HOME is not set, so name a directory for the record with --state".into())
+        })
+}
+
+fn show_history(arguments: &HistoryArguments) -> ExitCode {
+    let runs = state(arguments.state.as_ref()).and_then(|directory| {
+        if Record::is_there(&directory) {
+            Record::open(&directory)?.runs(arguments.limit)
+        } else {
+            Ok(Vec::new())
+        }
+    });
+    match runs {
+        Ok(runs) => print(
+            runs.iter()
+                .map(|(time, report)| history::line(*time, report, arguments.json))
+                .collect::<String>()
+                .as_bytes(),
+        ),
+        Err(stop) => complain(&stop.to_string(), FAILED),
+    }
+}
+
+/// What a run needs before it can start.
+struct Prepared {
+    source: Box<dyn Source>,
+    record: Option<RefCell<Record>>,
+    guard: Arc<Guard>,
+    children: Children,
+    options: Options,
+}
+
+fn prepare(arguments: &CheckArguments) -> Result<Prepared, Stop> {
+    let source = open(arguments)?;
+    let directory = state(arguments.state.as_ref())?;
+    let record = if arguments.dry_run && !Record::is_there(&directory) {
+        None
+    } else {
+        Some(RefCell::new(Record::open(&directory)?))
+    };
+    let seed = random().map_err(Stop::io("no random numbers"))? >> 32;
+    let options = options(arguments, seed);
     let temporary = arguments
         .temporary
         .clone()
@@ -226,13 +304,7 @@ fn check(arguments: &CheckArguments) -> ExitCode {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| "/var/tmp".into());
-    let prepared = random()
-        .map_err(Stop::io("no random numbers"))
-        .and_then(|seed| Ok((seed, open(arguments)?, Arc::new(Guard::create(&temporary)?))));
-    let (seed, source, guard) = match prepared {
-        Ok(prepared) => prepared,
-        Err(stop) => return complain(&stop.to_string(), UNFINISHED),
-    };
+    let guard = Arc::new(Guard::create(&temporary)?);
     for path in guard::remove_leftovers(&temporary) {
         let _ = writeln!(
             io::stderr(),
@@ -241,19 +313,38 @@ fn check(arguments: &CheckArguments) -> ExitCode {
         );
     }
     let children = Children::new(Arc::clone(&guard));
-    if let Err(error) = watch(&children, &guard, arguments.time_limit) {
-        return complain(&format!("cannot watch for signals: {error}"), UNFINISHED);
-    }
-    let options = Options {
-        everything: arguments.everything,
-        limits: Limits {
-            files: arguments.max_files,
-            bytes: arguments.max_size,
+    watch(&children, &guard, arguments.time_limit).map_err(Stop::io("cannot watch for signals"))?;
+    Ok(Prepared {
+        source,
+        record,
+        guard,
+        children,
+        options,
+    })
+}
+
+fn options(arguments: &CheckArguments, seed: u64) -> Options {
+    Options {
+        amount: if arguments.everything {
+            Amount::Everything
+        } else {
+            Amount::Sample {
+                limits: Limits {
+                    files: arguments.max_files,
+                    bytes: arguments.max_size,
+                },
+                seed: arguments.seed.unwrap_or(seed),
+                first: if arguments.seed.is_some() {
+                    First::Seed
+                } else {
+                    First::Unproven
+                },
+            }
         },
-        seed: arguments.seed.unwrap_or(seed >> 32),
+        accept_smaller: arguments.accept_smaller,
         max_age: arguments.max_age,
-        live: match arguments.live {
-            Some(ref path) => LiveFiles::Below(path.clone()),
+        live: match &arguments.live {
+            Some(path) => LiveFiles::Below(path.clone()),
             None if arguments.no_live => LiveFiles::Ignored,
             None => LiveFiles::InPlace,
         },
@@ -261,6 +352,13 @@ fn check(arguments: &CheckArguments) -> ExitCode {
         only: arguments.only.clone(),
         skip: arguments.skip.clone(),
         dry_run: arguments.dry_run,
+    }
+}
+
+fn check(arguments: &CheckArguments) -> ExitCode {
+    let prepared = match prepare(arguments) {
+        Ok(prepared) => prepared,
+        Err(stop) => return complain(&stop.to_string(), UNFINISHED),
     };
     let shows_phase = io::stderr().is_terminal() && !arguments.quiet;
     let phase = |what: &str| {
@@ -268,45 +366,41 @@ fn check(arguments: &CheckArguments) -> ExitCode {
             let _ = write!(io::stderr(), "\r\x1b[K{what} ");
         }
     };
-    let outcomes = Cell::new((false, false));
-    let written = Cell::new(ExitCode::SUCCESS);
     let check = Check {
         tool: tool_name(arguments.tool),
-        source: &*source,
-        options: &options,
-        children: &children,
-        guard: &guard,
+        source: &*prepared.source,
+        options: &prepared.options,
+        children: &prepared.children,
+        guard: &prepared.guard,
         now: Timestamp::now(),
         host: rustix::system::uname()
             .nodename()
             .to_string_lossy()
             .into_owned(),
+        record: prepared.record.as_ref(),
         phase: &phase,
     };
+    let (mut failed, mut unfinished, mut written) = (false, false, ExitCode::SUCCESS);
     check.run(&mut |report| {
         if shows_phase {
             let _ = write!(io::stderr(), "\r\x1b[K");
         }
-        let (failed, unfinished) = outcomes.get();
-        outcomes.set((
-            failed || report.outcome == Outcome::Failed,
-            unfinished || report.outcome == Outcome::Unfinished,
-        ));
-        let answer = answer(&report, arguments);
-        if print(answer.as_bytes()) != ExitCode::SUCCESS {
-            written.set(ExitCode::from(FAILED));
+        failed |= report.outcome == Outcome::Failed;
+        unfinished |= report.outcome == Outcome::Unfinished;
+        if print(answer(&report, arguments).as_bytes()) != ExitCode::SUCCESS {
+            written = ExitCode::from(FAILED);
         }
     });
-    if let Err(stop) = guard.finish() {
+    if let Err(stop) = prepared.guard.finish() {
         return complain(&stop.to_string(), UNFINISHED);
     }
-    if let Err(Stop::Signal(signal)) = children.go_on() {
+    if let Err(Stop::Signal(signal)) = prepared.children.go_on() {
         return ExitCode::from(u8::try_from(KILLED_BY_SIGNAL + signal).unwrap_or(FAILED));
     }
-    match outcomes.get() {
+    match (failed, unfinished) {
         (true, _) => ExitCode::from(FAILED),
         (false, true) => ExitCode::from(UNFINISHED),
-        (false, false) => written.get(),
+        (false, false) => written,
     }
 }
 

@@ -34,6 +34,7 @@ pub(crate) struct Report {
     pub(crate) snapshot: Option<SnapshotReport>,
     pub(crate) restored: Option<RestoredReport>,
     pub(crate) full_restore: Option<FullRestore>,
+    pub(crate) coverage: Option<Coverage>,
     pub(crate) problems: Vec<Remark>,
     pub(crate) not_proven: Vec<Remark>,
 }
@@ -71,7 +72,31 @@ pub(crate) struct FullRestore {
     pub(crate) measured: bool,
 }
 
+/// What was restored at least once, in this run and all before it.
+#[derive(Debug, Serialize)]
+pub(crate) struct Coverage {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+    /// When the file was restored that is longest ago.
+    pub(crate) oldest: Option<String>,
+    /// Runs like this one until nothing is left.
+    pub(crate) runs_left: Option<u64>,
+}
+
 impl Report {
+    /// The report as JSON with a few paths only, to be kept.
+    pub(crate) fn shortened(&self) -> serde_json::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        for list in ["problems", "not_proven"] {
+            for remark in value[list].as_array_mut().into_iter().flatten() {
+                if let Some(paths) = remark["paths"].as_array_mut() {
+                    paths.truncate(SHOWN_PATHS);
+                }
+            }
+        }
+        serde_json::to_string(&value)
+    }
+
     pub(crate) fn new(tool: &'static str, repository: String) -> Self {
         Self {
             outcome: Outcome::Unfinished,
@@ -81,6 +106,7 @@ impl Report {
             snapshot: None,
             restored: None,
             full_restore: None,
+            coverage: None,
             problems: Vec::new(),
             not_proven: Vec::new(),
         }
@@ -138,6 +164,9 @@ impl Report {
                 &format!("takes about {duration} to restore, {basis}"),
             );
         }
+        if let (Some(coverage), Some(snapshot)) = (&self.coverage, &self.snapshot) {
+            line(&mut text, "in all runs", &coverage.text(snapshot));
+        }
         remarks(&mut text, "not proven", &self.not_proven, all_paths);
         text
     }
@@ -175,6 +204,27 @@ impl Report {
         if !parts.is_empty() {
             line(text, "live files", &parts.join(", "));
         }
+    }
+}
+
+impl Coverage {
+    fn text(&self, snapshot: &SnapshotReport) -> String {
+        let mut text = format!(
+            "{}% of the files and {}% of the data restored at least once",
+            text::percent(self.files, snapshot.files),
+            text::percent(self.bytes, snapshot.bytes)
+        );
+        if let Some(day) = self.oldest.as_ref().and_then(|time| time.get(..10)) {
+            let _ = write!(text, ", the oldest on {day}");
+        }
+        if let Some(runs) = self.runs_left {
+            let _ = write!(
+                text,
+                ". {} like this one for the rest",
+                text::count(runs, "more run", "more runs")
+            );
+        }
+        text
     }
 }
 

@@ -170,6 +170,19 @@ pub(crate) fn count(number: u64, one: &str, many: &str) -> String {
     format!("{number} {}", if number == 1 { one } else { many })
 }
 
+/// A whole percentage that says 100 only when everything is there, and 0 only
+/// when nothing is.
+pub(crate) fn percent(part: u64, whole: u64) -> u64 {
+    if part >= whole {
+        return 100;
+    }
+    if part == 0 {
+        return 0;
+    }
+    let percent = u128::from(part) * 100 / u128::from(whole);
+    u64::try_from(percent).unwrap_or(99).clamp(1, 99)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +217,15 @@ mod tests {
         ] {
             assert_eq!(without_password(text), safe);
         }
+    }
+
+    #[test]
+    fn rounds_a_share_away_from_all_and_nothing() {
+        assert_eq!(percent(0, 10), 0);
+        assert_eq!(percent(1, 100_000), 1);
+        assert_eq!(percent(99_999, 100_000), 99);
+        assert_eq!(percent(100_000, 100_000), 100);
+        assert_eq!(percent(0, 0), 100);
     }
 
     #[test]

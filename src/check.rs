@@ -1,19 +1,23 @@
 //! One check: finds the newest snapshot of every series, restores from it and
 //! says what is right, what is wrong and what stays unproven.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
 use crate::children::{Children, Stop};
-use crate::choose::{Chosen, Limits, sample};
+use crate::choose::{Chosen, First, Limits, sample};
 use crate::compare::{Live, compare};
+use crate::coverage::coverage;
 use crate::guard::Guard;
 use crate::live::{Search, roots};
 use crate::pattern::Pattern;
+use crate::record::{Learned, Past, Record, file_key, path_key};
 use crate::remark::Remark;
 use crate::report::{FullRestore, Outcome, Report, RestoredReport, SnapshotReport};
+use crate::size::{Size, shrunk};
 use crate::snapshot::{Kind, Listing, Series, Snapshot, nanoseconds};
 use crate::source::{Choice, Restored, Source, Tools};
 use crate::text;
@@ -30,12 +34,22 @@ pub(crate) enum LiveFiles {
     Ignored,
 }
 
+/// How much is restored.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Amount {
+    Everything,
+    Sample {
+        limits: Limits,
+        seed: u64,
+        first: First,
+    },
+}
+
 /// What a check does.
 #[derive(Debug, Clone)]
 pub(crate) struct Options {
-    pub(crate) everything: bool,
-    pub(crate) limits: Limits,
-    pub(crate) seed: u64,
+    pub(crate) amount: Amount,
+    pub(crate) accept_smaller: bool,
     pub(crate) max_age: Duration,
     pub(crate) live: LiveFiles,
     pub(crate) expect_missing: Vec<Pattern>,
@@ -53,6 +67,8 @@ pub(crate) struct Check<'a> {
     pub(crate) guard: &'a Guard,
     pub(crate) now: Timestamp,
     pub(crate) host: String,
+    /// None when nothing is to be remembered.
+    pub(crate) record: Option<&'a RefCell<Record>>,
     /// Tells people what is going on.
     pub(crate) phase: &'a dyn Fn(&str),
 }
@@ -93,6 +109,7 @@ impl Check<'_> {
             report.problems = found.problems;
             report.problems.push(Remark::new("no_snapshot", message));
             report.outcome = Outcome::Failed;
+            self.remember(&mut report, &Learned::default());
             answer(report);
             return;
         }
@@ -107,7 +124,8 @@ impl Check<'_> {
                 ));
             }
             report.not_proven.extend(found.notes.iter().cloned());
-            let result = self.one(series, &mut report);
+            let mut learned = Learned::default();
+            let result = self.one(series, &mut report, &mut learned);
             let cleared = if self.options.dry_run {
                 Ok(())
             } else {
@@ -125,6 +143,7 @@ impl Check<'_> {
                 (None, true) if self.options.dry_run => Outcome::Planned,
                 (None, true) => Outcome::Passed,
             };
+            self.remember(&mut report, &learned);
             answer(report);
             if self.children.go_on().is_err() {
                 return;
@@ -166,7 +185,33 @@ impl Check<'_> {
         })
     }
 
-    fn one(&self, series: &Series, report: &mut Report) -> Result<(), Stop> {
+    fn past(&self, series: &str) -> Result<Past, Stop> {
+        self.record.map_or_else(
+            || Ok(Past::default()),
+            |record| record.borrow().past(self.tool, &self.source.name(), series),
+        )
+    }
+
+    /// Writes the result into the record. A run that cannot do that is not
+    /// finished: the next one would not know what failed.
+    fn remember(&self, report: &mut Report, learned: &Learned) {
+        let Some(record) = self.record.filter(|_| !self.options.dry_run) else {
+            return;
+        };
+        if let Err(stop) = record
+            .borrow_mut()
+            .save(self.now.as_second(), report, learned)
+        {
+            report
+                .problems
+                .push(Remark::new("not_recorded", stop.to_string()));
+            if report.outcome == Outcome::Passed {
+                report.outcome = Outcome::Unfinished;
+            }
+        }
+    }
+
+    fn one(&self, series: &Series, report: &mut Report, learned: &mut Learned) -> Result<(), Stop> {
         let Some(snapshot) = series.snapshots.first() else {
             return Ok(());
         };
@@ -175,20 +220,34 @@ impl Check<'_> {
         let mut listing = self.source.list(snapshot, &self.tools())?;
         let listed = started.elapsed();
         self.describe(snapshot, &mut listing, report);
+        let past = self.past(&series.name)?;
+        if listing.complete && listing.files().next().is_some() {
+            learned.size = self.size(series, &listing, &past, report)?;
+        }
 
-        let chosen = if self.options.everything {
-            Chosen {
+        let chosen = match self.options.amount {
+            Amount::Everything => Chosen {
                 files: listing.files().collect(),
-                too_large: Vec::new(),
-            }
-        } else {
-            sample(listing.files(), self.options.seed, self.options.limits)
+                ..Chosen::default()
+            },
+            Amount::Sample {
+                limits,
+                seed,
+                first,
+            } => sample(listing.files(), seed, limits, &past, first),
         };
         if self.options.dry_run {
             report.restored = Some(self.planned(&chosen));
             return Ok(());
         }
         report.not_proven.extend(unproven(&listing, &chosen));
+        if !chosen.not_retried.is_empty() {
+            report.problems.push(Remark::about(
+                "failed_before",
+                "files that failed in an earlier run and are larger than --max-size, so they were not tried again",
+                chosen.not_retried.iter().map(|entry| text::escape(&entry.path)),
+            ));
+        }
         if chosen.files.is_empty() {
             if listing.files().next().is_some() {
                 report.problems.push(Remark::new(
@@ -200,7 +259,8 @@ impl Check<'_> {
         }
         let restored = self.restore(snapshot, &listing, &chosen)?;
         let live = self.live(snapshot, report);
-        self.compare(&chosen, &restored, live.as_ref(), report)?;
+        self.compare(&chosen, &restored, live.as_ref(), report, learned)?;
+        report.coverage = Some(coverage(&listing, &chosen, &past, learned, self.now));
         if let Some(live) = &live {
             (self.phase)("looking for live files that are not in the snapshot");
             self.missing(live, snapshot, &listing, report)?;
@@ -239,11 +299,47 @@ impl Check<'_> {
         }
     }
 
+    /// Compares the size with the last one that was right, or on the first run
+    /// with the snapshot before. Returns the size when it is the new measure.
+    fn size(
+        &self,
+        series: &Series,
+        listing: &Listing,
+        past: &Past,
+        report: &mut Report,
+    ) -> Result<Option<Size>, Stop> {
+        let size = Size::of(listing);
+        let before = match (&past.size, series.snapshots.get(1)) {
+            (Some(size), _) => Some(size.clone()),
+            (None, Some(before)) => {
+                (self.phase)("reading the list of files of the snapshot before");
+                Some(self.source.list(before, &self.tools())?)
+                    .filter(|listing| listing.complete)
+                    .map(|listing| Size::of(&listing))
+            }
+            (None, None) => None,
+        };
+        let Some(before) = before else {
+            return Ok(Some(size));
+        };
+        let shrunk = shrunk(listing, &size, &before);
+        if self.options.accept_smaller {
+            report.not_proven.extend(shrunk);
+            return Ok(Some(size));
+        }
+        let is_right = shrunk.is_empty();
+        report.problems.extend(shrunk);
+        Ok(is_right.then_some(size))
+    }
+
     fn planned(&self, chosen: &Chosen) -> RestoredReport {
         RestoredReport {
             files: chosen.files.len() as u64,
             bytes: chosen.bytes(),
-            seed: (!self.options.everything).then_some(self.options.seed),
+            seed: match self.options.amount {
+                Amount::Everything => None,
+                Amount::Sample { seed, .. } => Some(seed),
+            },
             ..RestoredReport::default()
         }
     }
@@ -258,10 +354,9 @@ impl Check<'_> {
         self.check_space(count, size)?;
         let files = text::count(count, "file", "files");
         (self.phase)(&format!("restoring {files}, {}", text::size(size)));
-        let choice = if self.options.everything && listing.safe {
-            Choice::Everything
-        } else {
-            Choice::Files(&chosen.files)
+        let choice = match self.options.amount {
+            Amount::Everything if listing.safe => Choice::Everything,
+            _ => Choice::Files(&chosen.files),
         };
         let target = self.guard.clear()?;
         self.source
@@ -274,6 +369,7 @@ impl Check<'_> {
         restored: &Restored,
         live: Option<&Live>,
         report: &mut Report,
+        learned: &mut Learned,
     ) -> Result<(), Stop> {
         (self.phase)("comparing");
         let target = self.guard.restored();
@@ -285,6 +381,17 @@ impl Check<'_> {
             live,
             self.children,
         )?;
+        learned.good = compared.good.iter().map(|entry| file_key(entry)).collect();
+        learned.good_paths = compared
+            .good
+            .iter()
+            .map(|entry| path_key(&entry.path))
+            .collect();
+        learned.failed = compared
+            .bad
+            .iter()
+            .map(|entry| path_key(&entry.path))
+            .collect();
         report.problems.extend(compared.problems);
         if !compared.doubtful.is_empty() {
             report.not_proven.push(Remark::about(
