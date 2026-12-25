@@ -9,10 +9,13 @@ use std::path::Path;
 use crate::children::{Children, Stop};
 use crate::compare::{Live, changed, modified};
 use crate::pattern::Pattern;
+use crate::record::{Key, path_key};
 use crate::remark::{Item, Remark};
 use crate::snapshot::{Kind, Listing, parents};
 use crate::text;
 
+/// What stays unproven until somebody acts.
+const LASTING: [&str; 2] = ["absent", "live_unreadable"];
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
@@ -21,6 +24,8 @@ const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 pub(crate) struct Missing {
     pub(crate) problems: Vec<Remark>,
     pub(crate) notes: Vec<Remark>,
+    /// Every path that is missing, and that nothing else explains.
+    pub(crate) paths: Vec<Key>,
 }
 
 /// Where to look and what to leave out.
@@ -33,6 +38,8 @@ pub(crate) struct Search<'a> {
     pub(crate) expected: &'a [Pattern],
     /// Paths that no backup is expected to hold, such as the repository.
     pub(crate) is_ignored: &'a dyn Fn(&Path) -> bool,
+    /// Whether a path was missing in another snapshot already.
+    pub(crate) was_missing: &'a dyn Fn(&Key) -> bool,
 }
 
 /// Files below one path that is not in the snapshot.
@@ -49,7 +56,10 @@ struct Group {
 #[derive(Debug, Default)]
 struct Totals {
     old: Vec<Item>,
+    /// Missing in a second snapshot.
+    again: Vec<Item>,
     unclear: Vec<Item>,
+    paths: Vec<Key>,
     new: u64,
     expected: u64,
     caches: Vec<Item>,
@@ -224,17 +234,7 @@ impl Search<'_> {
             }
         }
         totals.expected += expected;
-        totals.new += group.new;
-        let count = group.old + group.unclear;
-        if count > 0 {
-            let what = text::count(count, "file", "files");
-            let line = of(path).with(format!("{what}, {}", text::size(group.bytes)));
-            if group.old > 0 {
-                totals.old.push(line);
-            } else {
-                totals.unclear.push(line);
-            }
-        }
+        totals.add(path, name, &group, self.was_missing);
         Ok(())
     }
 }
@@ -250,12 +250,10 @@ fn is_out_of_question(path: &Path, metadata: &Metadata, device: u64, totals: &mu
 
 impl Group {
     fn add(&mut self, metadata: &Metadata, since: i64, is_new: bool) {
+        self.bytes += metadata.len();
         if is_new {
             self.new += 1;
-            return;
-        }
-        self.bytes += metadata.len();
-        if modified(metadata) < since && changed(metadata) < since {
+        } else if modified(metadata) < since && changed(metadata) < since {
             self.old += 1;
         } else {
             self.unclear += 1;
@@ -264,9 +262,33 @@ impl Group {
 }
 
 impl Totals {
+    fn add(&mut self, path: &Path, name: &[u8], group: &Group, was_missing: &dyn Fn(&Key) -> bool) {
+        let count = group.old + group.unclear + group.new;
+        if count == 0 {
+            return;
+        }
+        let what = text::count(count, "file", "files");
+        let item = of(path).with(format!("{what}, {}", text::size(group.bytes)));
+        if group.old > 0 {
+            self.old.push(item);
+            return;
+        }
+        let key = path_key(name);
+        let is_again = was_missing(&key);
+        self.paths.push(key);
+        if is_again {
+            self.again.push(item);
+        } else if group.unclear > 0 {
+            self.unclear.push(item);
+        } else {
+            self.new += group.new;
+        }
+    }
+
     fn in_words(mut self) -> Missing {
         for list in [
             &mut self.old,
+            &mut self.again,
             &mut self.unclear,
             &mut self.caches,
             &mut self.unreadable,
@@ -282,9 +304,19 @@ impl Totals {
                 .problems
                 .push(remark.accepted_by("--expect-missing PATH"));
         }
+        if !self.again.is_empty() {
+            let message = "live paths that are missing in a second snapshot";
+            let remark = Remark::about("missing_again", message, self.again);
+            missing
+                .problems
+                .push(remark.accepted_by("--expect-missing PATH"));
+        }
+        missing.paths = self.paths;
         let mut note = |kind, message: &str, lines: Vec<Item>| {
             if !lines.is_empty() {
-                missing.notes.push(Remark::about(kind, message, lines));
+                let mut remark = Remark::about(kind, message, lines);
+                remark.is_lasting = LASTING.contains(&kind);
+                missing.notes.push(remark);
             }
         };
         note(

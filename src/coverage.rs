@@ -5,12 +5,13 @@ use std::collections::HashSet;
 use jiff::Timestamp;
 
 use crate::choose::Chosen;
-use crate::record::{Key, Learned, Past, file_key, path_key};
+use crate::record::{Key, Learned, Past, path_key};
+use crate::remark::{Item, Remark};
 use crate::report::Coverage;
-use crate::snapshot::{Kind, Listing, total};
+use crate::snapshot::{Entry, Listing};
+use crate::text;
 
-/// Adds up what was restored at least once, and finds what the record can
-/// forget.
+/// Adds up what came back at least once, and finds what the record can forget.
 pub(crate) fn coverage(
     listing: &Listing,
     chosen: &Chosen,
@@ -18,72 +19,120 @@ pub(crate) fn coverage(
     learned: &mut Learned,
     now: Timestamp,
 ) -> Coverage {
-    let good: HashSet<Key> = learned.good.iter().copied().collect();
-    let bad: HashSet<Key> = learned.outdated.iter().copied().collect();
+    let good: HashSet<Key> = learned.good.iter().map(|(path, _)| *path).collect();
+    let bad: HashSet<Key> = learned.failed.iter().copied().collect();
+    let too_large: HashSet<&[u8]> = chosen.too_large.iter().map(|entry| &*entry.path).collect();
     let mut current = HashSet::new();
-    let (mut files, mut bytes, mut oldest) = (0, 0, None);
-    let (mut new_files, mut new_bytes) = (0, 0);
+    let mut oldest: Option<i64> = None;
+    let (mut done, mut new, mut left) = (Sum::default(), Sum::default(), Sum::default());
     for entry in listing.files() {
-        let key = file_key(entry);
-        let before = past
-            .restored
-            .get(&key)
-            .copied()
-            .filter(|_| !bad.contains(&key));
-        current.insert(key);
-        let time = if good.contains(&key) {
+        let path = path_key(&entry.path);
+        current.insert(path);
+        let before = past.proven(entry).filter(|_| !bad.contains(&path));
+        let time = if good.contains(&path) {
             Some(now.as_second())
         } else {
             before
         };
-        if let Some(time) = time {
-            files += 1;
-            bytes = u64::saturating_add(bytes, entry.size);
-            oldest = Some(oldest.map_or(time, |oldest: i64| oldest.min(time)));
-            if before.is_none() {
-                new_files += 1;
-                new_bytes = u64::saturating_add(new_bytes, entry.size);
+        match time {
+            Some(time) => {
+                done.add(entry);
+                oldest = Some(oldest.map_or(time, |oldest| oldest.min(time)));
+                if past.proven(entry).is_none() {
+                    new.add(entry);
+                }
             }
+            None if too_large.contains(&*entry.path) => {}
+            None => left.add(entry),
         }
     }
     if listing.complete {
-        let gone = past.restored.keys();
+        let is_gone = |path: &&Key| !current.contains(*path);
         learned
-            .outdated
-            .extend(gone.filter(|key| !current.contains(*key)));
-        if !past.failed.is_empty() {
-            let paths: HashSet<Key> = listing.files().map(|entry| path_key(&entry.path)).collect();
-            learned
-                .good_paths
-                .extend(past.failed.iter().filter(|key| !paths.contains(*key)));
-        }
+            .forgotten
+            .extend(past.restored.keys().filter(is_gone));
+        learned.resolved.extend(past.failed.iter().filter(is_gone));
     }
-    let never = (
-        chosen.too_large.len() as u64,
-        total(chosen.too_large.iter().copied()),
-    );
-    let left_files = listing.count(Kind::File).saturating_sub(files + never.0);
-    let left_bytes = listing
-        .bytes()
-        .saturating_sub(bytes.saturating_add(never.1));
-    let runs = |left: u64, new: u64| {
-        if left == 0 {
-            Some(0)
-        } else {
-            left.checked_add(new - 1)?.checked_div(new)
-        }
+    learned.left = Some((left.files, left.bytes));
+    // What was unproven before this run and not after the last one has changed
+    // in between, and will do so again.
+    let changed = |before: Option<u64>, left: u64, new: u64| {
+        before.map_or(0, |before| left.saturating_add(new).saturating_sub(before))
     };
-    let runs_left = if new_files == 0 {
-        None
-    } else {
-        runs(left_files, new_files).max(runs(left_bytes, new_bytes.max(1)))
-    };
+    let by_files = changed(past.left.map(|left| left.0), left.files, new.files);
+    let by_bytes = changed(past.left.map(|left| left.1), left.bytes, new.bytes);
+    let runs_left = runs(left.files, new.files, by_files)
+        .and_then(|files| Some(files.max(runs(left.bytes, new.bytes, by_bytes)?)));
     Coverage {
-        files,
-        bytes,
+        files: done.files,
+        bytes: done.bytes,
         oldest: oldest
             .and_then(|time| Timestamp::from_second(time).ok())
             .map(|time| time.to_string()),
         runs_left: runs_left.filter(|runs| *runs > 0),
+        falls_behind: past.left.is_some() && runs_left.is_none(),
+    }
+}
+
+/// Runs until nothing is left, when each one restores as much as this one and
+/// as much changes before each. None when that never ends.
+fn runs(left: u64, new: u64, changed: u64) -> Option<u64> {
+    if left == 0 {
+        return Some(0);
+    }
+    let progress = new.checked_sub(changed).filter(|progress| *progress > 0)?;
+    Some(left.div_ceil(progress))
+}
+
+#[derive(Default)]
+struct Sum {
+    files: u64,
+    bytes: u64,
+}
+
+impl Sum {
+    fn add(&mut self, entry: &Entry) {
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(entry.size);
+    }
+}
+
+/// Names what no run restored in any version, the largest first.
+pub(crate) fn never_restored(listing: &Listing, chosen: &Chosen, past: &Past) -> Option<Remark> {
+    let known: HashSet<&[u8]> = [&chosen.files, &chosen.too_large, &chosen.not_retried]
+        .into_iter()
+        .flatten()
+        .map(|entry| &*entry.path)
+        .collect();
+    let mut never: Vec<&Entry> = listing
+        .files()
+        .filter(|entry| !known.contains(&*entry.path))
+        .filter(|entry| !past.restored.contains_key(&path_key(&entry.path)))
+        .collect();
+    never.sort_by(|one, other| (other.size, &one.path).cmp(&(one.size, &other.path)));
+    let items = never
+        .iter()
+        .map(|entry| Item::new(&entry.path).with(text::size(entry.size)));
+    (!never.is_empty()).then(|| {
+        Remark::about(
+            "never_restored",
+            "files that no run restored yet, the largest first",
+            items,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_estimate_needs_progress() {
+        assert_eq!(runs(0, 0, 0), Some(0));
+        assert_eq!(runs(100, 10, 0), Some(10));
+        assert_eq!(runs(100, 10, 5), Some(20));
+        assert_eq!(runs(101, 10, 5), Some(21));
+        assert_eq!(runs(100, 10, 10), None);
+        assert_eq!(runs(100, 0, 0), None);
     }
 }

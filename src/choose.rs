@@ -40,7 +40,7 @@ impl<'a> Chosen<'a> {
 /// What comes first in a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum First {
-    /// Files that were never restored, then the ones longest ago.
+    /// Files that were never restored, and changed ones that wait the longest.
     Unproven,
     /// Only the seed counts.
     Seed,
@@ -57,10 +57,11 @@ pub(crate) fn sample<'a>(
     first: First,
 ) -> Chosen<'a> {
     let mut chosen = Chosen::default();
-    let mut ranked = Vec::new();
+    let mut queues = Queues::default();
     for entry in files {
         let fits = entry.size <= limits.bytes;
-        if past.failed.contains(&path_key(&entry.path)) {
+        let path = path_key(&entry.path);
+        if past.failed.contains(&path) {
             let list = if fits {
                 &mut chosen.files
             } else {
@@ -69,19 +70,24 @@ pub(crate) fn sample<'a>(
             list.push(entry);
             continue;
         }
-        let restored = past.restored.get(&file_key(entry)).copied();
-        if fits {
-            let turn = if first == First::Seed { None } else { restored };
-            ranked.push((turn, rank(seed, &entry.path), entry));
-        } else if restored.is_none() {
-            chosen.too_large.push(entry);
+        let last = past.restored.get(&path);
+        let is_proven = last.is_some_and(|version| version.key == file_key(entry));
+        let turn = Turn {
+            time: last.map_or(0, |version| version.time),
+            rank: rank(seed, &entry.path),
+            entry,
+        };
+        match (fits, first, last) {
+            (false, ..) if is_proven => {}
+            (false, ..) => chosen.too_large.push(entry),
+            (true, First::Seed, _) => queues.proven.push(Turn { time: 0, ..turn }),
+            (true, First::Unproven, None) => queues.never.push(turn),
+            (true, First::Unproven, Some(_)) if is_proven => queues.proven.push(turn),
+            (true, First::Unproven, Some(_)) => queues.waiting.push(turn),
         }
     }
-    ranked.sort_unstable_by(|one, other| {
-        (one.0, one.1, &one.2.path).cmp(&(other.0, other.1, &other.2.path))
-    });
     let (mut count, mut bytes) = (0, 0_u64);
-    for (_, _, entry) in ranked {
+    for entry in queues.in_order(rank(seed, b"")[0].is_multiple_of(2)) {
         if count == limits.files {
             break;
         }
@@ -92,6 +98,54 @@ pub(crate) fn sample<'a>(
         }
     }
     chosen
+}
+
+/// A file that waits to be restored.
+struct Turn<'a> {
+    time: i64,
+    rank: [u8; 16],
+    entry: &'a Entry,
+}
+
+#[derive(Default)]
+struct Queues<'a> {
+    /// No version of the path was ever restored.
+    never: Vec<Turn<'a>>,
+    /// An older version was.
+    waiting: Vec<Turn<'a>>,
+    /// This version was.
+    proven: Vec<Turn<'a>>,
+}
+
+impl<'a> Queues<'a> {
+    /// Files that were never restored and changed ones take turns, so neither
+    /// keeps the other from its turn. What stands first in a queue may be as
+    /// large as the whole sample, so a coin decides which queue begins.
+    fn in_order(mut self, waiting_begins: bool) -> impl Iterator<Item = &'a Entry> {
+        for queue in [&mut self.never, &mut self.waiting, &mut self.proven] {
+            queue.sort_unstable_by(|one, other| {
+                (one.time, one.rank, &one.entry.path).cmp(&(
+                    other.time,
+                    other.rank,
+                    &other.entry.path,
+                ))
+            });
+        }
+        // By chance alone a large file would hardly ever fit.
+        let sizes = self.never.iter().enumerate();
+        if let Some((largest, _)) = sizes.max_by_key(|(_, turn)| turn.entry.size) {
+            self.never[..=largest].rotate_right(1);
+        }
+        let (mut one, mut other) = (self.never.into_iter(), self.waiting.into_iter());
+        if waiting_begins {
+            std::mem::swap(&mut one, &mut other);
+        }
+        let both = std::iter::from_fn(move || {
+            std::mem::swap(&mut one, &mut other);
+            other.next().or_else(|| one.next())
+        });
+        both.chain(self.proven).map(|turn| turn.entry)
+    }
 }
 
 fn rank(seed: u64, path: &[u8]) -> [u8; 16] {
@@ -106,6 +160,7 @@ fn rank(seed: u64, path: &[u8]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::{Key, Version};
     use crate::snapshot::Kind;
     use crate::snapshot::tests::entry;
 
@@ -124,6 +179,16 @@ mod tests {
             limits,
             &Past::default(),
             First::Unproven,
+        )
+    }
+
+    fn came_back(entry: &Entry, time: i64) -> (Key, Version) {
+        (
+            path_key(&entry.path),
+            Version {
+                key: file_key(entry),
+                time,
+            },
         )
     }
 
@@ -180,17 +245,14 @@ mod tests {
         let mut past = Past::default();
         for run in 0..10 {
             let chosen = sample(files.iter(), run, limits, &past, First::Unproven);
-            let new = chosen
-                .files
-                .iter()
-                .filter(|entry| !past.restored.contains_key(&file_key(entry)))
-                .count();
+            let is_new = |entry: &&&Entry| past.proven(entry).is_none();
+            let new = chosen.files.iter().filter(is_new).count();
             assert_eq!(new, if run == 9 { 5 } else { 10 });
             past.restored.extend(
                 chosen
                     .files
                     .iter()
-                    .map(|entry| (file_key(entry), run.cast_signed())),
+                    .map(|entry| came_back(entry, run.cast_signed())),
             );
         }
         // Now the oldest come first.
@@ -198,7 +260,7 @@ mod tests {
         let ages: Vec<i64> = chosen
             .files
             .iter()
-            .map(|entry| past.restored[&file_key(entry)])
+            .map(|entry| past.proven(entry).unwrap())
             .collect();
         assert!(ages.iter().all(|age| *age <= 1), "{ages:?}");
         let by_seed = names(&sample(files.iter(), 7, limits, &past, First::Seed));
@@ -237,6 +299,60 @@ mod tests {
             assert_eq!(names(&chosen)[..3], ["f1", "f2", "f3"]);
             assert_eq!(chosen.files.len(), 4);
             assert_eq!(chosen.not_retried[0].path[..], *b"large");
+        }
+    }
+
+    /// Every night all files change and some are new. The dump takes nearly
+    /// the whole sample.
+    #[test]
+    fn a_large_file_that_always_changes_gets_its_turn() {
+        let limits = Limits {
+            files: 50,
+            bytes: 100,
+        };
+        let mut past = Past::default();
+        let mut turns = Vec::new();
+        for night in 0..80 {
+            let mut files = files(300);
+            files.push(entry("dump", Kind::File, 95));
+            files.extend(
+                (0..60).map(|number| entry(&format!("new{night}-{number}"), Kind::File, 1)),
+            );
+            for file in &mut files {
+                file.modified = night;
+            }
+            let chosen = sample(
+                files.iter(),
+                night.cast_unsigned(),
+                limits,
+                &past,
+                First::Unproven,
+            );
+            if names(&chosen).contains(&"dump".to_owned()) {
+                turns.push(night);
+            }
+            past.restored
+                .extend(chosen.files.iter().map(|entry| came_back(entry, night)));
+        }
+        assert!(turns[0] < 5, "{turns:?}");
+        let longest = turns.windows(2).map(|pair| pair[1] - pair[0]).max();
+        assert!(longest.is_some_and(|nights| nights < 25), "{turns:?}");
+    }
+
+    #[test]
+    fn a_large_file_that_was_never_restored_begins() {
+        let mut files = files(500);
+        files.push(entry("large", Kind::File, 100));
+        for seed in 0..10 {
+            let chosen = by_seed(
+                &files,
+                seed,
+                Limits {
+                    files: 50,
+                    bytes: 100,
+                },
+            );
+            assert_eq!(names(&chosen), ["large"]);
         }
     }
 }

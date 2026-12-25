@@ -59,6 +59,15 @@ impl Live {
             && !parents(path).any(|parent| self.was_moved(parent))
     }
 
+    /// Whether a directory is not there now. A name that the tool cannot tell
+    /// exactly says nothing.
+    pub(crate) fn is_removed(&self, path: &[u8]) -> bool {
+        let is_exact = std::str::from_utf8(path)
+            .is_ok_and(|path| !path.contains(['?', char::REPLACEMENT_CHARACTER]));
+        let found = self.root.join(OsStr::from_bytes(path)).symlink_metadata();
+        is_exact && found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
     /// Whether a directory got another name or a link another target since.
     /// The dates of what is in it do not show that.
     fn was_moved(&self, path: &[u8]) -> bool {

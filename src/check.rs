@@ -2,7 +2,7 @@
 //! says what is right, what is wrong and what stays unproven.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use crate::children::{Children, Stop};
 use crate::choose::{Chosen, First, Limits, sample};
 use crate::compare::{Live, compare};
-use crate::coverage::coverage;
+use crate::coverage::{coverage, never_restored};
 use crate::demand::{Demands, Selected};
 use crate::guard::Guard;
 use crate::live::{Search, roots};
@@ -26,6 +26,9 @@ use crate::text;
 
 /// Clocks of two machines may differ this much.
 pub(crate) const CLOCK_DIFFERENCE: i64 = 300;
+/// Seconds until gaps are told again. A little less than a week, so that a
+/// nightly run does not miss the hour.
+const TELL_AGAIN: i64 = 7 * 86_400 - 3600;
 /// The clock of a file system is behind by up to this many nanoseconds.
 const CLOCK_STEP: i64 = 1_000_000_000;
 
@@ -148,6 +151,7 @@ impl Check<'_> {
                 (None, true) if self.options.dry_run => Outcome::Planned,
                 (None, true) => Outcome::Passed,
             };
+            self.tell_gaps(&mut report, &mut learned);
             self.remember(&mut report, &learned);
             answer(report);
             if self.children.go_on().is_err() {
@@ -271,6 +275,23 @@ impl Check<'_> {
         }
     }
 
+    /// Decides whether gaps that no later run closes are told although all is
+    /// right: when there is a new kind of them, and then once a week.
+    fn tell_gaps(&self, report: &mut Report, learned: &mut Learned) {
+        let now = self.now.as_second();
+        let lasting = report.not_proven.iter().filter(|remark| remark.is_lasting);
+        let kinds: BTreeSet<&str> = lasting.map(|remark| remark.kind).collect();
+        let is_known = |(told, time): &(String, i64)| {
+            let told: Vec<&str> = told.split(' ').collect();
+            now - time < TELL_AGAIN && kinds.iter().all(|kind| told.contains(kind))
+        };
+        if !kinds.is_empty() && !learned.told.as_ref().is_some_and(is_known) {
+            report.tells_gaps = true;
+            let kinds: Vec<&str> = kinds.into_iter().collect();
+            learned.told = Some((kinds.join(" "), now));
+        }
+    }
+
     fn one(&self, series: &Series, report: &mut Report, learned: &mut Learned) -> Result<(), Stop> {
         let Some(snapshot) = series.snapshots.first() else {
             return Ok(());
@@ -281,8 +302,10 @@ impl Check<'_> {
         let listed = started.elapsed();
         self.describe(snapshot, &mut listing, report);
         let past = self.past(&series.name)?;
+        learned.told.clone_from(&past.told);
+        let live = self.live(snapshot, report);
         if listing.complete && listing.files().next().is_some() {
-            learned.size = self.size(series, &listing, &past, report)?;
+            learned.size = self.size(series, &listing, &past, live.as_ref(), report)?;
         }
 
         let selected = self.options.demands.select(&listing, nanoseconds(self.now));
@@ -324,13 +347,22 @@ impl Check<'_> {
             return Ok(());
         }
         let restored = self.restore(snapshot, &listing, &chosen)?;
-        let live = self.live(snapshot, report);
         self.compare(&chosen, &restored, live.as_ref(), report, learned)?;
         self.demand(&selected, &chosen, learned, report)?;
-        report.coverage = Some(coverage(&listing, &chosen, &past, learned, self.now));
+        let coverage = coverage(&listing, &chosen, &past, learned, self.now);
+        let mut never = never_restored(&listing, &chosen, &past);
+        if coverage.falls_behind {
+            let message = "files change faster than runs like this one restore them. More of them come back with --max-files and --max-size";
+            report
+                .not_proven
+                .push(Remark::new("falls_behind", message).lasting());
+            never = never.map(Remark::lasting);
+        }
+        report.not_proven.extend(never);
+        report.coverage = Some(coverage);
         if let Some(live) = &live {
             (self.phase)("looking for live files that are not in the snapshot");
-            self.missing(live, snapshot, &listing, report)?;
+            self.missing(live, snapshot, &listing, &past, report, learned)?;
         }
         if let Some(done) = report
             .restored
@@ -398,6 +430,7 @@ impl Check<'_> {
         series: &Series,
         listing: &Listing,
         past: &Past,
+        live: Option<&Live>,
         report: &mut Report,
     ) -> Result<Option<Size>, Stop> {
         let size = Size::of(listing);
@@ -414,13 +447,28 @@ impl Check<'_> {
         let Some(before) = before else {
             return Ok(Some(size));
         };
-        let shrunk = shrunk(listing, &size, &before);
+        let is_expected = |path: &[u8]| {
+            self.options
+                .expect_missing
+                .iter()
+                .any(|pattern| pattern.covers(path))
+        };
+        let is_removed =
+            |path: &[u8]| is_expected(path) || live.is_some_and(|live| live.is_removed(path));
+        let shrunk = shrunk(listing, &size, &before, &is_removed);
+        if !shrunk.removed.is_empty() {
+            report.not_proven.push(Remark::about(
+                "removed",
+                "directories that are gone from the snapshot, and from the live files or as --expect-missing says",
+                shrunk.removed,
+            ));
+        }
         if self.options.accept_smaller {
-            report.not_proven.extend(shrunk);
+            report.not_proven.extend(shrunk.problems);
             return Ok(Some(size));
         }
-        let is_right = shrunk.is_empty();
-        report.problems.extend(shrunk);
+        let is_right = shrunk.problems.is_empty();
+        report.problems.extend(shrunk.problems);
         Ok(is_right.then_some(size))
     }
 
@@ -473,17 +521,13 @@ impl Check<'_> {
             live,
             self.children,
         )?;
-        learned.good = compared.good.iter().map(|entry| file_key(entry)).collect();
-        learned.good_paths = compared
-            .good
-            .iter()
-            .map(|entry| path_key(&entry.path))
-            .collect();
+        let came_back = |entry: &&Entry| (path_key(&entry.path), file_key(entry));
+        learned.good = compared.good.iter().map(came_back).collect();
         // What came back once and does not now is as if it never did.
         let failed = [&compared.bad, &compared.doubtful, &compared.unreached];
         for entry in failed.into_iter().flatten() {
             learned.failed.push(path_key(&entry.path));
-            learned.outdated.push(file_key(entry));
+            learned.forgotten.push(path_key(&entry.path));
         }
         report.problems.extend(compared.problems);
         if !compared.doubtful.is_empty() {
@@ -504,11 +548,9 @@ impl Check<'_> {
             ));
         }
         if !compared.unreadable.is_empty() {
-            report.not_proven.push(Remark::about(
-                "live_unreadable",
-                "live files that could not be read to compare",
-                compared.unreadable,
-            ));
+            let message = "live files that could not be read to compare";
+            let remark = Remark::about("live_unreadable", message, compared.unreadable);
+            report.not_proven.push(remark.lasting());
         }
         if live.is_some() && compared.equal == 0 && !compared.good.is_empty() {
             report.not_proven.push(Remark::new(
@@ -547,7 +589,7 @@ impl Check<'_> {
         learned: &Learned,
         report: &mut Report,
     ) -> Result<(), Stop> {
-        let good: HashSet<Key> = learned.good_paths.iter().copied().collect();
+        let good: HashSet<Key> = learned.good.iter().map(|(path, _)| *path).collect();
         let is_good = |entry: &Entry| good.contains(&path_key(&entry.path));
         let demands = &self.options.demands;
         if !demands.commands.is_empty() && chosen.files.iter().any(|entry| !is_good(entry)) {
@@ -567,7 +609,9 @@ impl Check<'_> {
         live: &Live,
         snapshot: &Snapshot,
         listing: &Listing,
+        past: &Past,
         report: &mut Report,
+        learned: &mut Learned,
     ) -> Result<(), Stop> {
         if !listing.complete {
             report.not_proven.push(Remark::new(
@@ -586,14 +630,18 @@ impl Check<'_> {
                 roots.iter().map(Item::new),
             ));
         }
+        let this = path_key(snapshot.id.as_bytes());
         let search = Search {
             live,
             roots: &roots,
             listing,
             expected: &self.options.expect_missing,
             is_ignored: &is_ignored,
+            was_missing: &|path| past.missing.get(path).is_some_and(|first| *first != this),
         };
         let missing = search.run(self.children)?;
+        let first = |path: Key| (path, past.missing.get(&path).copied().unwrap_or(this));
+        learned.missing = Some(missing.paths.into_iter().map(first).collect());
         report.problems.extend(missing.problems);
         report.not_proven.extend(missing.notes);
         Ok(())
@@ -658,7 +706,9 @@ impl Check<'_> {
             .map(|root| Live { root, since, began })
             .map_err(|reason| {
                 let message = format!("nothing was compared with live files: {reason}");
-                report.not_proven.push(Remark::new("not_compared", message));
+                let mut remark = Remark::new("not_compared", message);
+                remark.is_lasting = !matches!(self.options.live, LiveFiles::Ignored);
+                report.not_proven.push(remark);
             })
             .ok()
     }
@@ -715,14 +765,15 @@ fn unproven(listing: &Listing, chosen: &Chosen) -> Vec<Remark> {
         unproven.push(Remark::new("not_chosen", message).counted(left));
     }
     if !chosen.too_large.is_empty() {
-        unproven.push(Remark::about(
+        let remark = Remark::about(
             "too_large",
             "of these, files larger than --max-size, which no run will restore",
             chosen
                 .too_large
                 .iter()
                 .map(|entry| Item::new(&entry.path).with(text::size(entry.size))),
-        ));
+        );
+        unproven.push(remark.lasting());
     }
     let (links, special) = (listing.count(Kind::Link), listing.count(Kind::Special));
     if links + special > 0 {

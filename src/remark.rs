@@ -16,6 +16,9 @@ pub(crate) struct Remark {
     /// The option that accepts it from now on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) accept: Option<&'static str>,
+    /// Whether the next runs cannot prove it either, unless somebody acts.
+    #[serde(skip)]
+    pub(crate) is_lasting: bool,
 }
 
 /// One path, or one name of something else.
@@ -49,6 +52,7 @@ impl Remark {
             count: 1,
             items: Vec::new(),
             accept: None,
+            is_lasting: false,
         }
     }
 
@@ -73,6 +77,11 @@ impl Remark {
 
     pub(crate) fn accepted_by(mut self, option: &'static str) -> Self {
         self.accept = Some(option);
+        self
+    }
+
+    pub(crate) fn lasting(mut self) -> Self {
+        self.is_lasting = true;
         self
     }
 
