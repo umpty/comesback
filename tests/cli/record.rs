@@ -156,10 +156,10 @@ fn a_snapshot_that_lost_half_fails_until_it_is_accepted() {
         assert!(answer.has("shrunk", "problems"));
         let emptied = answer.remark("emptied", "problems").expect("it is found");
         assert!(
-            emptied["paths"][0]
+            emptied["items"][0]["name"]
                 .as_str()
                 .expect("a path")
-                .ends_with("live/docs: 41 files before"),
+                .ends_with("live/docs"),
             "{emptied}"
         );
     }

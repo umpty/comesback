@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::OFlags;
 
 use crate::children::{Children, Stop};
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::Entry;
 use crate::source::{Restored, Source};
 use crate::text;
@@ -36,7 +36,7 @@ pub(crate) struct Compared<'a> {
     /// Not there, after such an error.
     pub(crate) unreached: Vec<&'a Entry>,
     pub(crate) problems: Vec<Remark>,
-    pub(crate) unreadable: Vec<String>,
+    pub(crate) unreadable: Vec<Item>,
 }
 
 /// The live files.
@@ -135,7 +135,7 @@ pub(crate) fn compare<'a>(
                 result.alone += 1;
                 result
                     .unreadable
-                    .push(format!("{}: {error}", text::escape(&entry.path)));
+                    .push(Item::new(&entry.path).with(error.to_string()));
             }
             Beside::Alone | Beside::Differs => result.alone += 1,
         }
@@ -151,20 +151,20 @@ pub(crate) fn compare<'a>(
 }
 
 fn in_words(faults: &[(&Entry, Fault)]) -> Vec<Remark> {
-    let list = |kind, message: &str, line: &dyn Fn(&Entry, &Fault) -> Option<String>| {
-        let lines: Vec<String> = faults
+    let list = |kind, message: &str, line: &dyn Fn(&Entry, &Fault) -> Option<Item>| {
+        let lines: Vec<Item> = faults
             .iter()
             .filter_map(|(entry, fault)| line(entry, fault))
             .collect();
         (!lines.is_empty()).then(|| Remark::about(kind, message, lines))
     };
-    let name = |entry: &Entry| text::escape(&entry.path);
+    let name = |entry: &Entry| Item::new(&entry.path);
     [
         list(
             "damaged",
             "files damaged in the repository",
             &|entry, fault| match fault {
-                Fault::Damaged(message) => Some(format!("{}: {message}", name(entry))),
+                Fault::Damaged(message) => Some(name(entry).with(message)),
                 _ => None,
             },
         ),
@@ -173,7 +173,7 @@ fn in_words(faults: &[(&Entry, Fault)]) -> Vec<Remark> {
             "files that did not come back",
             &|entry, fault| match fault {
                 Fault::Missing => Some(name(entry)),
-                Fault::NotAFile => Some(format!("{}: something else than a file", name(entry))),
+                Fault::NotAFile => Some(name(entry).with("something else than a file")),
                 _ => None,
             },
         ),
@@ -181,12 +181,11 @@ fn in_words(faults: &[(&Entry, Fault)]) -> Vec<Remark> {
             "wrong_size",
             "files that came back with another size than the snapshot says",
             &|entry, fault| match fault {
-                Fault::Size { found } => Some(format!(
-                    "{}: {} instead of {}",
-                    name(entry),
+                Fault::Size { found } => Some(name(entry).with(format!(
+                    "{} instead of {}",
                     text::size(*found),
                     text::size(entry.size)
-                )),
+                ))),
                 _ => None,
             },
         ),
@@ -194,7 +193,7 @@ fn in_words(faults: &[(&Entry, Fault)]) -> Vec<Remark> {
             "unreadable",
             "restored files that cannot be read",
             &|entry, fault| match fault {
-                Fault::Unreadable(error) => Some(format!("{}: {error}", name(entry))),
+                Fault::Unreadable(error) => Some(name(entry).with(error.to_string())),
                 _ => None,
             },
         ),

@@ -5,8 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 
-use crate::remark::Remark;
-use crate::text;
+use crate::remark::{Item, Remark};
 
 /// Snapshots of the same thing, taken again and again.
 #[derive(Debug, Clone)]
@@ -150,7 +149,7 @@ impl Listing {
             listing.problems.push(Remark::about(
                 "unsafe_path",
                 "names that lead outside of the snapshot or stand for two things, not restored",
-                refused.iter().map(|path| text::escape(path)),
+                refused.iter().map(Item::new),
             ));
         }
         listing
@@ -207,7 +206,7 @@ impl Listing {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.files().map(|entry| entry.size).sum()
+        total(self.files())
     }
 
     /// The topmost paths of the list, for tools that do not say what was
@@ -219,6 +218,11 @@ impl Listing {
             .map(|entry| entry.path.to_vec())
             .collect()
     }
+}
+
+/// The size of files together. A list can claim more than a number holds.
+pub(crate) fn total<'a>(files: impl Iterator<Item = &'a Entry>) -> u64 {
+    files.fold(0, |total, entry| total.saturating_add(entry.size))
 }
 
 /// The directories above a path, the nearest first.
@@ -265,6 +269,7 @@ pub(crate) fn nanoseconds(time: Timestamp) -> i64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::text;
 
     pub(crate) fn entry(path: &str, kind: Kind, size: u64) -> Entry {
         Entry {
@@ -306,7 +311,7 @@ pub(crate) mod tests {
             false,
         );
         assert_eq!(paths(&listing), ["a", "a/link", "a/file"]);
-        assert_eq!(listing.problems[0].paths, ["a/link/x/passwd"]);
+        assert_eq!(listing.problems[0].items, [Item::new("a/link/x/passwd")]);
         assert_eq!(listing.positions[&b"a/file"[..]], 2);
     }
 
@@ -322,7 +327,7 @@ pub(crate) mod tests {
         };
         let below = [entry("a/x", Kind::File, 1), entry("c", Kind::File, 1)];
         let strict = Listing::new(raw().into_iter().chain(below), false);
-        assert_eq!(strict.problems[0].paths, ["a", "b", "a/x"]);
+        assert_eq!(strict.problems[0].items, ["a", "b", "a/x"].map(Item::new));
         assert_eq!(paths(&strict), ["c"]);
         let archive = Listing::new(raw(), true);
         assert_eq!(archive.problems, []);

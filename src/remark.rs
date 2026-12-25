@@ -2,8 +2,8 @@
 
 use serde::Serialize;
 
-/// Paths kept with one remark. The count is always exact.
-const MAX_PATHS: usize = 1000;
+/// Items kept with one remark. The count is always exact.
+const MAX_ITEMS: usize = 1000;
 
 /// A problem, or something that stays unproven.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -12,10 +12,33 @@ pub(crate) struct Remark {
     pub(crate) kind: &'static str,
     pub(crate) message: String,
     pub(crate) count: u64,
-    pub(crate) paths: Vec<String>,
+    pub(crate) items: Vec<Item>,
     /// The option that accepts it from now on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) accept: Option<&'static str>,
+}
+
+/// One path, or one name of something else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Item {
+    /// The name as it is, apart from bytes that are not UTF-8.
+    pub(crate) name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+}
+
+impl Item {
+    pub(crate) fn new(name: impl AsRef<[u8]>) -> Self {
+        Self {
+            name: String::from_utf8_lossy(name.as_ref()).into_owned(),
+            detail: None,
+        }
+    }
+
+    pub(crate) fn with(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 }
 
 impl Remark {
@@ -24,23 +47,24 @@ impl Remark {
             kind,
             message: message.into(),
             count: 1,
-            paths: Vec::new(),
+            items: Vec::new(),
             accept: None,
         }
     }
 
-    /// A remark about paths, with their number at the end of the message.
+    /// A remark about several things, with their number at the end of the
+    /// message.
     pub(crate) fn about(
         kind: &'static str,
         message: &str,
-        paths: impl IntoIterator<Item = String>,
+        items: impl IntoIterator<Item = Item>,
     ) -> Self {
         let mut remark = Self::new(kind, String::new());
         remark.count = 0;
-        for path in paths {
+        for item in items {
             remark.count += 1;
-            if remark.paths.len() < MAX_PATHS {
-                remark.paths.push(path);
+            if remark.items.len() < MAX_ITEMS {
+                remark.items.push(item);
             }
         }
         remark.message = format!("{message}: {}", remark.count);

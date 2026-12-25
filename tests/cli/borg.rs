@@ -214,7 +214,7 @@ fn finds_an_excluded_directory() {
         .remark("not_in_snapshot", "problems")
         .expect("it is found");
     assert!(
-        missing["paths"][0]
+        missing["items"][0]["name"]
             .as_str()
             .expect("a path")
             .starts_with(excluded)

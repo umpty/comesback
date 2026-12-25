@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::record::{Key, path_key};
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Kind, Listing, parents};
 use crate::text;
 
@@ -25,7 +25,7 @@ impl Size {
         let mut size = Self::default();
         for file in listing.files() {
             size.files += 1;
-            size.bytes += file.size;
+            size.bytes = size.bytes.saturating_add(file.size);
             for parent in parents(&file.path) {
                 *directories.entry(parent).or_default() += 1;
             }
@@ -59,7 +59,7 @@ pub(crate) fn shrunk(listing: &Listing, now: &Size, before: &Size) -> Vec<Remark
         .collect();
     let is_emptied =
         |path: &[u8]| !filled.contains(path) && before.directories.contains_key(&path_key(path));
-    let mut emptied: Vec<String> = listing
+    let mut emptied: Vec<Item> = listing
         .entries
         .iter()
         .filter(|entry| entry.kind == Kind::Directory && is_emptied(&entry.path))
@@ -70,15 +70,11 @@ pub(crate) fn shrunk(listing: &Listing, now: &Size, before: &Size) -> Vec<Remark
                 .get(&path_key(&entry.path))
                 .copied()
                 .unwrap_or(0);
-            format!(
-                "{}: {} before",
-                text::escape(&entry.path),
-                text::count(files, "file", "files")
-            )
+            Item::new(&entry.path).with(format!("{} before", text::count(files, "file", "files")))
         })
         .collect();
     if !emptied.is_empty() {
-        emptied.sort();
+        emptied.sort_by(|one, other| one.name.cmp(&other.name));
         let remark = Remark::about(
             "emptied",
             "directories that held files and are empty now",
@@ -125,7 +121,7 @@ mod tests {
         assert_eq!(kinds(&listing(18, &["a", "a/b"])), ["shrunk"]);
         let empty = listing(0, &["a", "a/b"]);
         let found = shrunk(&empty, &Size::of(&empty), &before);
-        assert_eq!(found[1].paths, ["a: 39 files before"]);
+        assert_eq!(found[1].items, [Item::new("a").with("39 files before")]);
         assert_eq!(kinds(&listing(0, &["y"])), ["shrunk"]);
     }
 }

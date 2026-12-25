@@ -98,10 +98,10 @@ fn the_cache_of_this_machine_does_not_hide_damage() {
     let damaged = answer.remark("damaged", "problems").expect("it is found");
     assert_eq!(damaged["count"], 1);
     assert!(
-        damaged["paths"][0]
+        damaged["items"][0]["name"]
             .as_str()
             .expect("a path")
-            .contains("live/large: kopia says")
+            .contains("live/large")
     );
     let answer = place.check_json(&["kopia", "--everything"]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
@@ -172,10 +172,10 @@ fn finds_an_ignored_directory() {
         .remark("not_in_snapshot", "problems")
         .expect("it is found");
     assert!(
-        missing["paths"][0]
+        missing["items"][0]["name"]
             .as_str()
             .expect("a path")
-            .contains("live/docs  (41 files"),
+            .ends_with("live/docs"),
         "{missing}"
     );
 }

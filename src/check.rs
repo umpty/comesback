@@ -17,7 +17,7 @@ use crate::guard::Guard;
 use crate::live::{Search, roots};
 use crate::pattern::Pattern;
 use crate::record::{Key, Learned, Past, Record, file_key, path_key};
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::report::{FullRestore, Outcome, Report, RestoredReport, SnapshotReport};
 use crate::size::{Size, shrunk};
 use crate::snapshot::{Entry, Kind, Listing, Series, Snapshot, nanoseconds};
@@ -123,7 +123,7 @@ impl Check<'_> {
                 report.not_proven.push(Remark::about(
                     "other_series",
                     "other series in the repository, not looked at",
-                    found.others.iter().cloned(),
+                    found.others.iter().map(Item::new),
                 ));
             }
             report.not_proven.extend(found.notes.iter().cloned());
@@ -170,22 +170,77 @@ impl Check<'_> {
     fn series(&self) -> Result<Found, Stop> {
         (self.phase)("reading the snapshots");
         let inventory = self.source.inventory(&self.tools())?;
-        let (wanted, others): (Vec<Series>, Vec<Series>) =
-            inventory.series.into_iter().partition(|series| {
-                let matches = |patterns: &[Pattern]| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern.matches(series.name.as_bytes()))
-                };
-                (self.options.only.is_empty() || matches(&self.options.only))
-                    && !matches(&self.options.skip)
-            });
+        let mut problems = inventory.problems;
+        let names: Vec<&str> = inventory
+            .series
+            .iter()
+            .map(|series| series.name.as_str())
+            .collect();
+        problems.extend(self.unmatched(&names));
+        problems.extend(self.gone(&names)?);
+        let (wanted, others): (Vec<Series>, Vec<Series>) = inventory
+            .series
+            .into_iter()
+            .partition(|series| self.is_wanted(&series.name));
         Ok(Found {
             wanted,
             others: others.into_iter().map(|series| series.name).collect(),
-            problems: inventory.problems,
+            problems,
             notes: inventory.notes,
         })
+    }
+
+    fn is_wanted(&self, series: &str) -> bool {
+        let matches = |patterns: &[Pattern]| {
+            patterns
+                .iter()
+                .any(|pattern| pattern.matches(series.as_bytes()))
+        };
+        (self.options.only.is_empty() || matches(&self.options.only))
+            && !matches(&self.options.skip)
+    }
+
+    /// Series that were asked for and are not there, next to others that are.
+    fn unmatched(&self, names: &[&str]) -> Option<Remark> {
+        let is_there =
+            |pattern: &&Pattern| names.iter().any(|name| pattern.matches(name.as_bytes()));
+        let unmatched: Vec<Item> = self
+            .options
+            .only
+            .iter()
+            .filter(|pattern| !is_there(pattern))
+            .map(|pattern| Item::new(pattern.written()))
+            .collect();
+        // When nothing matches at all, that is said once and in other words.
+        let some_match = unmatched.len() < self.options.only.len();
+        (!unmatched.is_empty() && some_match).then(|| {
+            Remark::about(
+                "no_series",
+                "asked for with --only and not in the repository",
+                unmatched,
+            )
+        })
+    }
+
+    /// Series that earlier runs checked, and of which not one snapshot is left.
+    fn gone(&self, names: &[&str]) -> Result<Option<Remark>, Stop> {
+        let Some(record) = self.record else {
+            return Ok(None);
+        };
+        let known = record.borrow().series(self.tool, &self.source.name())?;
+        let gone: Vec<Item> = known
+            .iter()
+            .filter(|name| !names.contains(&name.as_str()) && self.is_wanted(name))
+            .map(Item::new)
+            .collect();
+        Ok((!gone.is_empty()).then(|| {
+            Remark::about(
+                "series_gone",
+                "series of earlier runs without a snapshot now",
+                gone,
+            )
+            .accepted_by("--skip SERIES")
+        }))
     }
 
     fn past(&self, series: &str) -> Result<Past, Stop> {
@@ -254,7 +309,7 @@ impl Check<'_> {
             report.problems.push(Remark::about(
                 "failed_before",
                 "files that failed in an earlier run and are larger than --max-size, so they were not tried again",
-                chosen.not_retried.iter().map(|entry| text::escape(&entry.path)),
+                chosen.not_retried.iter().map(|entry| Item::new(&entry.path)),
             ));
         }
         if chosen.files.is_empty() {
@@ -413,10 +468,7 @@ impl Check<'_> {
             report.not_proven.push(Remark::about(
                 "doubtful",
                 "files that came back from a restore with an error, and could not be compared",
-                compared
-                    .doubtful
-                    .iter()
-                    .map(|entry| text::escape(&entry.path)),
+                compared.doubtful.iter().map(|entry| Item::new(&entry.path)),
             ));
         }
         if !compared.unreached.is_empty() {
@@ -426,7 +478,7 @@ impl Check<'_> {
                 compared
                     .unreached
                     .iter()
-                    .map(|entry| text::escape(&entry.path)),
+                    .map(|entry| Item::new(&entry.path)),
             ));
         }
         if !compared.unreadable.is_empty() {
@@ -509,7 +561,7 @@ impl Check<'_> {
             report.not_proven.push(Remark::about(
                 "searched_below",
                 "the snapshot does not say what was to be in it. Missing files were searched only below",
-                roots.iter().map(|root| text::escape(root)),
+                roots.iter().map(Item::new),
             ));
         }
         let search = Search {
@@ -603,7 +655,7 @@ fn empty_roots(snapshot: &Snapshot, listing: &Listing) -> Vec<Remark> {
             "the newest snapshot holds no file at all",
         )];
     }
-    let empty: Vec<String> = snapshot
+    let empty: Vec<Item> = snapshot
         .roots
         .iter()
         .filter(|root| !root.is_empty())
@@ -615,7 +667,7 @@ fn empty_roots(snapshot: &Snapshot, listing: &Listing) -> Vec<Remark> {
                     .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
             })
         })
-        .map(|root| format!("/{}", text::escape(root)))
+        .map(|root| Item::new([b"/", root.as_slice()].concat()))
         .collect();
     if empty.is_empty() {
         return Vec::new();
@@ -646,7 +698,7 @@ fn unproven(listing: &Listing, chosen: &Chosen) -> Vec<Remark> {
             chosen
                 .too_large
                 .iter()
-                .map(|entry| format!("{}: {}", text::escape(&entry.path), text::size(entry.size))),
+                .map(|entry| Item::new(&entry.path).with(text::size(entry.size))),
         ));
     }
     let (links, special) = (listing.count(Kind::Link), listing.count(Kind::Special));

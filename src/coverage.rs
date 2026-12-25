@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use crate::choose::Chosen;
 use crate::record::{Key, Learned, Past, file_key, path_key};
 use crate::report::Coverage;
-use crate::snapshot::{Kind, Listing};
+use crate::snapshot::{Kind, Listing, total};
 
 /// Adds up what was restored at least once, and finds what the record can
 /// forget.
@@ -38,11 +38,11 @@ pub(crate) fn coverage(
         };
         if let Some(time) = time {
             files += 1;
-            bytes += entry.size;
+            bytes = u64::saturating_add(bytes, entry.size);
             oldest = Some(oldest.map_or(time, |oldest: i64| oldest.min(time)));
             if before.is_none() {
                 new_files += 1;
-                new_bytes += entry.size;
+                new_bytes = u64::saturating_add(new_bytes, entry.size);
             }
         }
     }
@@ -60,10 +60,12 @@ pub(crate) fn coverage(
     }
     let never = (
         chosen.too_large.len() as u64,
-        chosen.too_large.iter().map(|entry| entry.size).sum::<u64>(),
+        total(chosen.too_large.iter().copied()),
     );
     let left_files = listing.count(Kind::File).saturating_sub(files + never.0);
-    let left_bytes = listing.bytes().saturating_sub(bytes + never.1);
+    let left_bytes = listing
+        .bytes()
+        .saturating_sub(bytes.saturating_add(never.1));
     let runs = |left: u64, new: u64| {
         if left == 0 {
             Some(0)

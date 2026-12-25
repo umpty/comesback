@@ -101,10 +101,10 @@ fn names_the_file_with_a_flipped_byte() {
         let damaged = answer.remark("damaged", "problems").expect("it is found");
         assert_eq!(damaged["count"], 1);
         assert!(
-            damaged["paths"][0]
+            damaged["items"][0]["name"]
                 .as_str()
                 .expect("a path")
-                .contains("live/large: ")
+                .ends_with("live/large")
         );
         assert_eq!(answer.json()["restored"]["equal"], 48);
     }
@@ -203,4 +203,45 @@ fn every_series_is_checked_unless_told_otherwise() {
     );
     let answer = place.check(&["restic", &name, "--only", "nothing"]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
+    let answer = place.check_json(&["restic", &name, "--only", "*live", "--only", "web2:*"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let missing = answer.remark("no_series", "problems").expect("it is named");
+    assert_eq!(missing["items"][0]["name"], "web2:*");
+}
+
+#[test]
+fn a_series_that_disappears_is_missed() {
+    let (place, _, name) = backed_up();
+    let other = place.write("other/file", "x");
+    let other = other.to_str().expect("UTF-8");
+    place.tool(
+        "restic",
+        &[
+            "--quiet", "--repo", &name, "backup", "--tag", "other", other,
+        ],
+    );
+    assert_eq!(place.check(&["restic", &name]).code, Some(0));
+    let snapshots = place.tool(
+        "restic",
+        &["--repo", &name, "snapshots", "--tag", "other", "--json"],
+    );
+    let snapshots: serde_json::Value = serde_json::from_str(&snapshots).expect("JSON");
+    let id = snapshots[0]["id"].as_str().expect("an id").to_owned();
+    place.tool("restic", &["--repo", &name, "forget", &id]);
+    for _ in 0..2 {
+        let answer = place.check_json(&["restic", &name]);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+        assert_eq!(
+            answer
+                .remark("series_gone", "problems")
+                .expect("it is named")["count"],
+            1
+        );
+    }
+    assert_eq!(
+        place
+            .check(&["restic", &name, "--skip", "*/other/file"])
+            .code,
+        Some(0)
+    );
 }

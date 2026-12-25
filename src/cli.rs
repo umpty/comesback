@@ -83,8 +83,8 @@ With --json every series is one line:
   coverage      files and bytes restored at least once in all runs, oldest, and
                 runs_left
   met           what was demanded and is so: kind and message
-  problems      kind, message, count, paths, of which 1000 are listed at most,
-                and accept, the option that accepts it
+  problems      kind, message, count, items with a name and a detail, of which
+                1000 are listed at most, and accept, the option that accepts it
   not_proven    the same for what nobody can tell after this run
 
 Examples:
@@ -95,7 +95,7 @@ Examples:
 
 const HISTORY_HELP: &str = "\
 With --json every run is one line: the report of the check as it was, with five
-paths of each remark at most, and run, the time.
+items of each remark at most, and run, the time.
 
 Example:
   comesback history --limit 5";
@@ -223,7 +223,7 @@ struct CheckArguments {
     /// Print nothing when everything is right
     #[arg(long, short)]
     quiet: bool,
-    /// Print up to 1000 paths where there are five otherwise
+    /// Print up to 1000 names where there are five otherwise
     #[arg(long, short)]
     verbose: bool,
     /// Colour the output
@@ -348,6 +348,12 @@ struct Prepared {
 }
 
 fn prepare(arguments: &CheckArguments) -> Result<Prepared, Stop> {
+    if let Some(live) = arguments.live.as_ref().filter(|live| !live.is_dir()) {
+        return Err(Stop::Failed(format!(
+            "--live: {} is not a directory",
+            text::path(live)
+        )));
+    }
     let source = open(arguments)?;
     let directory = state(arguments.state.as_ref())?;
     let record = if arguments.dry_run && !Record::is_there(&directory) {

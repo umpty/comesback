@@ -95,16 +95,12 @@ fn a_restore_that_goes_wrong_in_every_way_is_seen() {
     restic(&place, &list, restore);
     let answer = check(&place, &[]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
-    let paths = |kind: &str| answer.remark(kind, "problems").expect("it is found")["paths"].clone();
+    let paths = |kind: &str| answer.remark(kind, "problems").expect("it is found")["items"].clone();
     assert_eq!(
         paths("wrong_size"),
-        serde_json::json!(["a/short: 1 B instead of 2 B"])
+        serde_json::json!([{"name": "a/short", "detail": "1 B instead of 2 B"}])
     );
-    let absent = [
-        "a/gone",
-        "a/link: something else than a file",
-        "a/pipe: something else than a file",
-    ];
+    let absent = ["\"a/gone\"", "\"a/link\"", "\"a/pipe\""];
     assert_eq!(
         paths("not_restored").as_array().expect("a list").len(),
         absent.len()
@@ -231,4 +227,30 @@ fn long_lists_are_cut_in_text_and_counted() {
         text.contains("a/11") && !text.contains("more") && text.starts_with("\u{1b}[1;31mFAILED"),
         "{text}"
     );
+}
+
+#[test]
+fn sizes_that_no_disk_holds_are_not_restored() {
+    let place = Place::new();
+    let entry = |name: &str| {
+        format!(
+            "{{\"path\":\"/a/{name}\",\"type\":\"file\",\"size\":{}}}\n",
+            u64::MAX
+        )
+    };
+    restic(&place, &[entry("one"), entry("two")].concat(), "true");
+    for arguments in [
+        &["--everything"][..],
+        &["--max-size", "16777215T", "--also", "a"],
+    ] {
+        let answer = check(&place, arguments);
+        assert_eq!(answer.code, Some(3), "{answer:?}");
+        let message = answer.remark("stopped", "problems").expect("it is told")["message"].clone();
+        assert!(
+            message.as_str().expect("text").contains("not enough space"),
+            "{message}"
+        );
+        assert!(!place.path("log").exists(), "the restore did not start");
+    }
+    assert!(place.is_clean());
 }

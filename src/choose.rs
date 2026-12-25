@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::record::{Past, file_key, path_key};
-use crate::snapshot::Entry;
+use crate::snapshot::{Entry, total};
 
 /// The most that a sample may hold.
 #[derive(Debug, Clone, Copy)]
@@ -33,7 +33,7 @@ impl<'a> Chosen<'a> {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.files.iter().map(|entry| entry.size).sum()
+        total(self.files.iter().copied())
     }
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn sample<'a>(
         if count == limits.files {
             break;
         }
-        if bytes + entry.size <= limits.bytes {
+        if entry.size <= limits.bytes - bytes {
             bytes += entry.size;
             count += 1;
             chosen.files.push(entry);

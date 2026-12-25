@@ -16,7 +16,7 @@ use super::newest::Place;
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::Stop;
 use crate::compressed;
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, Kind, Listing, Snapshot, clean, series};
 use crate::text;
 use crate::tree::Tree;
@@ -201,7 +201,7 @@ impl Source for Tar {
                 return Ok(());
             }
             if member.is_packed {
-                packed.push(text::escape(&member.path));
+                packed.push(Item::new(&member.path));
                 kind = Kind::Special;
             }
             if member.kind == EntryType::Link {
