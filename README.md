@@ -2,22 +2,14 @@
 
 # comesback
 
-Proves that a restic, BorgBackup, Kopia or tar backup can be restored, by restoring it and checking the result.
+Proves that a restic backup can be restored, by restoring it and checking the result.
 
 Not released yet.
 
 ## Install and update
 
-Linux and macOS:
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/umpty/install/main/install.sh | sh -s -- comesback
-```
-
-Windows:
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/umpty/install/main/install.ps1))) -Name comesback
 ```
 
 Run the same command again to update. With Homebrew: `brew install umpty/tap/comesback` and `brew upgrade`.
@@ -25,8 +17,12 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/com
 ## Usage
 
 ```sh
-comesback
+comesback check restic /srv/backup
 ```
+
+It takes the password from where restic does, restores a random sample of the newest snapshot into a private temporary directory, compares it with the live files, and removes it. The repository is only read.
+
+`comesback check --help` describes every option.
 
 ## Development
 
@@ -34,7 +30,7 @@ comesback
 make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/architecture.md](docs/architecture.md).
 
 ## License
 

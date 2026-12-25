@@ -1,0 +1,221 @@
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, SystemTime};
+
+use crate::common::{Answer, Place};
+
+/// A repository of the live files, made with these options of restic.
+fn backed_up(place: &Place, options: &[&str]) -> String {
+    let repository = place.path("repository").to_str().expect("UTF-8").to_owned();
+    let live = place.path("live").to_str().expect("UTF-8").to_owned();
+    place.tool("restic", &["init", "--quiet", "--repo", &repository]);
+    place.tool(
+        "restic",
+        &[
+            &["--quiet", "--repo", &repository, "backup", &live],
+            options,
+        ]
+        .concat(),
+    );
+    repository
+}
+
+fn check(place: &Place, repository: &str, options: &[&str]) -> Answer {
+    place.check_json(&[&["restic", repository], options].concat())
+}
+
+#[test]
+fn finds_an_excluded_directory() {
+    let place = Place::new();
+    place.fill();
+    place.write("live/mail/one", "x");
+    place.write("live/mail/deep/two", "xy");
+    let live = place.path("live").to_str().expect("UTF-8").to_owned();
+    let repository = backed_up(&place, &["--exclude", &format!("{live}/mail")]);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let missing = answer
+        .remark("not_in_snapshot", "problems")
+        .expect("it is found");
+    assert_eq!(
+        missing["paths"],
+        serde_json::json!([format!("{live}/mail  (2 files, 3 B)")])
+    );
+    let answer = check(
+        &place,
+        &repository,
+        &["--expect-missing", &format!("{live}/mail")],
+    );
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(
+        answer
+            .remark("expected", "not_proven")
+            .expect("it is counted")["count"],
+        2
+    );
+}
+
+#[test]
+fn finds_a_disk_that_was_not_mounted() {
+    let place = Place::new();
+    place.write("live/docs/file", "x");
+    fs::create_dir(place.path("live/photos")).expect("a new directory");
+    place.write("photos/a", "1");
+    place.write("photos/b", "2");
+    let repository = backed_up(&place, &[]);
+    fs::remove_dir(place.path("live/photos")).expect("it is empty");
+    fs::rename(place.path("photos"), place.path("live/photos")).expect("one disk");
+    // Files on a disk that is mounted later keep all their dates. A rename
+    // shows in the date of the directory only.
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let missing = answer
+        .remark("not_in_snapshot", "problems")
+        .expect("it is found");
+    assert!(
+        missing["paths"][0]
+            .as_str()
+            .expect("a path")
+            .ends_with("live/photos  (2 files, 2 B)")
+    );
+}
+
+#[test]
+fn a_backup_of_nothing_fails() {
+    let place = Place::new();
+    let repository = backed_up(&place, &[]);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(answer.has("no_files", "problems"));
+}
+
+#[test]
+fn an_empty_path_next_to_a_full_one_fails() {
+    let place = Place::new();
+    place.write("live/file", "x");
+    fs::create_dir(place.path("empty")).expect("a new directory");
+    let repository = backed_up(&place, &[place.path("empty").to_str().expect("UTF-8")]);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert_eq!(
+        answer
+            .remark("empty_path", "problems")
+            .expect("it is found")["count"],
+        1
+    );
+}
+
+#[test]
+fn changes_since_the_snapshot_are_no_problem() {
+    let place = Place::new();
+    place.fill();
+    let repository = backed_up(&place, &[]);
+    place.write("live/docs/file3", "changed");
+    place.write("live/docs/new", "new");
+    fs::remove_file(place.path("live/docs/file4")).expect("a live file");
+    fs::rename(
+        place.path("live/docs/file5"),
+        place.path("live/docs/file5.old"),
+    )
+    .expect("one directory");
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    let report = answer.json();
+    assert_eq!(report["restored"]["changed"], 1);
+    assert_eq!(report["restored"]["gone"], 2);
+    assert_eq!(report["restored"]["equal"], 46);
+    assert_eq!(
+        answer.remark("moved", "not_proven").expect("it is named")["count"],
+        1
+    );
+    assert!(answer.has("new", "not_proven"));
+}
+
+#[test]
+fn a_change_without_a_trace_is_a_problem() {
+    let place = Place::new();
+    place.fill();
+    let repository = backed_up(&place, &[]);
+    let path = place.path("live/large");
+    let modified = fs::metadata(&path)
+        .expect("it is there")
+        .modified()
+        .expect("a date");
+    let mut content = fs::read(&path).expect("a file");
+    content[2_000_000] ^= 1;
+    fs::write(&path, content).expect("space");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("a file")
+        .set_modified(modified)
+        .expect("a date");
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let differs = answer.remark("differs", "problems").expect("it is found");
+    assert!(
+        differs["paths"][0]
+            .as_str()
+            .expect("a path")
+            .ends_with("live/large")
+    );
+}
+
+#[test]
+fn says_when_nothing_was_compared() {
+    let place = Place::new();
+    place.fill();
+    let repository = backed_up(&place, &["--host", "elsewhere"]);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    let message = answer
+        .remark("not_compared", "not_proven")
+        .expect("it is named")["message"]
+        .clone();
+    assert!(message.as_str().expect("text").contains("elsewhere"));
+    assert_eq!(answer.json()["restored"]["alone"], 49);
+    let answer = check(&place, &repository, &["--live", "/"]);
+    assert_eq!(answer.json()["restored"]["equal"], 49);
+    let answer = check(&place, &repository, &["--no-live"]);
+    assert!(answer.has("not_compared", "not_proven"));
+}
+
+#[test]
+fn marked_caches_are_named_and_no_problem() {
+    let place = Place::new();
+    place.write("live/file", "x");
+    place.write(
+        "live/cache/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    place.write("live/cache/data", "x");
+    let live = place.path("live/cache").to_str().expect("UTF-8").to_owned();
+    let repository = backed_up(&place, &["--exclude", &live]);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(
+        answer.remark("caches", "not_proven").expect("it is named")["count"],
+        1
+    );
+}
+
+#[test]
+fn reading_leaves_the_live_files_as_they_are() {
+    let place = Place::new();
+    place.fill();
+    let repository = backed_up(&place, &[]);
+    let path = place.path("live/large");
+    let before = fs::metadata(&path).expect("it is there");
+    check(&place, &repository, &["--everything"]);
+    let after = fs::metadata(&path).expect("it is there");
+    assert_eq!(
+        (before.mtime_nsec(), before.ctime_nsec()),
+        (after.mtime_nsec(), after.ctime_nsec())
+    );
+    assert!(
+        SystemTime::now()
+            .duration_since(after.modified().expect("a date"))
+            .expect("the past")
+            < Duration::from_secs(600)
+    );
+}

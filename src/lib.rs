@@ -1,15 +1,19 @@
+//! Proves that a backup can be restored, by restoring it and checking the result.
+
 #![forbid(unsafe_code)]
 
-pub fn greet(name: &str) -> String {
-    format!("hello, {name}")
-}
+pub mod cli;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greets() {
-        assert_eq!(greet("world"), "hello, world");
-    }
-}
+mod check;
+mod children;
+mod choose;
+mod compare;
+mod guard;
+mod live;
+mod pattern;
+mod remark;
+mod report;
+mod snapshot;
+mod source;
+mod text;
+mod tree;
