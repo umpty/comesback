@@ -123,6 +123,7 @@ pub(crate) struct Call {
     program: PathBuf,
     arguments: Vec<OsString>,
     environment: Vec<(OsString, Option<OsString>)>,
+    directory: Option<PathBuf>,
 }
 
 impl Call {
@@ -131,6 +132,7 @@ impl Call {
             program: find(program)?,
             arguments: Vec::new(),
             environment: Vec::new(),
+            directory: None,
         })
     }
 
@@ -154,6 +156,11 @@ impl Call {
 
     pub(crate) fn unset(mut self, name: impl Into<OsString>) -> Self {
         self.environment.push((name.into(), None));
+        self
+    }
+
+    pub(crate) fn within(mut self, directory: &Path) -> Self {
+        self.directory = Some(directory.to_owned());
         self
     }
 }
@@ -229,6 +236,9 @@ impl Children {
             .arg(EXECUTE)
             .arg(&call.program)
             .args(&call.arguments);
+        if let Some(directory) = &call.directory {
+            command.current_dir(directory);
+        }
         for (variable, value) in &call.environment {
             match value {
                 Some(value) => command.env(variable, value),

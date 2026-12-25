@@ -19,8 +19,10 @@ pub(crate) struct Series {
 /// One snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct Snapshot {
-    /// What the tool calls it, exactly.
+    /// What the user calls it, exactly.
     pub(crate) id: String,
+    /// What the tool wants to get to restore it.
+    pub(crate) handle: String,
     /// What people call it.
     pub(crate) label: String,
     pub(crate) time: Timestamp,
@@ -29,6 +31,12 @@ pub(crate) struct Snapshot {
     /// The paths that were backed up, as they are written in the list of
     /// files. Empty when the tool does not say.
     pub(crate) roots: Vec<Vec<u8>>,
+    /// The number of files, when the tool counted them.
+    pub(crate) files: Option<u64>,
+    /// The only file, when a single file was backed up.
+    pub(crate) single: Option<Entry>,
+    /// What went wrong when it was made.
+    pub(crate) problems: Vec<Remark>,
 }
 
 /// Puts snapshots into series by name.
@@ -77,6 +85,8 @@ pub(crate) struct Entry {
     pub(crate) size: u64,
     /// Nanoseconds since 1970, cut to what the tool stores.
     pub(crate) modified: i64,
+    /// How the tool finds the content, when that is not the path.
+    pub(crate) object: Option<Box<str>>,
 }
 
 /// The files of one snapshot, checked so that every path stays below the
@@ -259,6 +269,7 @@ pub(crate) mod tests {
             kind,
             size,
             modified: 0,
+            object: None,
         }
     }
 
@@ -330,10 +341,14 @@ pub(crate) mod tests {
     fn sorts_snapshots_into_series() {
         let snapshot = |id: &str, second| Snapshot {
             id: id.to_owned(),
+            handle: id.to_owned(),
             label: id.to_owned(),
             time: Timestamp::from_second(second).unwrap(),
             host: None,
             roots: Vec::new(),
+            files: None,
+            single: None,
+            problems: Vec::new(),
         };
         let all = series([
             ("b".to_owned(), snapshot("1", 1)),

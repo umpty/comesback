@@ -21,6 +21,8 @@ use crate::guard::{self, Guard, random};
 use crate::pattern::Pattern;
 use crate::report::{Outcome, Report};
 use crate::source::Source;
+use crate::source::borg::Borg;
+use crate::source::kopia::Kopia;
 use crate::source::restic::Restic;
 use crate::text;
 
@@ -75,6 +77,8 @@ enum Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Tool {
     Restic,
+    Borg,
+    Kopia,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -310,12 +314,16 @@ fn open(arguments: &CheckArguments) -> Result<Box<dyn Source>, Stop> {
     let repository = arguments.repository.clone();
     Ok(match arguments.tool {
         Tool::Restic => Box::new(Restic::new(repository)?),
+        Tool::Borg => Box::new(Borg::new(repository)?),
+        Tool::Kopia => Box::new(Kopia::new(repository)?),
     })
 }
 
 fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Restic => "restic",
+        Tool::Borg => "borg",
+        Tool::Kopia => "kopia",
     }
 }
 

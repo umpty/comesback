@@ -150,7 +150,7 @@ impl Restic {
             .argument(target)
             .arguments(patterns)
             .argument("--")
-            .argument(&snapshot.id);
+            .argument(&snapshot.handle);
         let mut said = Vec::new();
         let finished = tools.children.run(&call, None, |output| {
             let mut line = Vec::new();
@@ -232,7 +232,11 @@ impl Source for Restic {
             (
                 text::message(&name),
                 Snapshot {
+                    handle: snapshot.id.clone(),
                     id: snapshot.id,
+                    files: None,
+                    single: None,
+                    problems: Vec::new(),
                     label,
                     time: snapshot.time,
                     host,
@@ -243,6 +247,7 @@ impl Source for Restic {
         Ok(Inventory {
             series: series(snapshots),
             problems,
+            notes: Vec::new(),
         })
     }
 
@@ -250,7 +255,7 @@ impl Source for Restic {
         let call = self
             .call(tools)?
             .arguments(["ls", "--"])
-            .argument(&snapshot.id);
+            .argument(&snapshot.handle);
         let mut entries = Vec::new();
         let mut odd = None;
         let finished = tools.children.run(&call, None, |output| {
@@ -272,6 +277,7 @@ impl Source for Restic {
                         },
                         size,
                         modified: mtime.map_or(0, nanoseconds),
+                        object: None,
                     }),
                     Err(_) if odd.is_none() => odd = plain(&String::from_utf8_lossy(&line)),
                     _ => {}

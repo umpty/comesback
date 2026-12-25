@@ -112,6 +112,8 @@ impl Place {
             .env("HOME", self.path("home"))
             .env("TMPDIR", self.path("temporary"))
             .env("RESTIC_PASSWORD", "of the test")
+            .env("BORG_PASSPHRASE", "of the test")
+            .env("KOPIA_CHECK_FOR_UPDATES", "false")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_CONFIG_HOME")

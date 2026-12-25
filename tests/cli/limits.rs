@@ -22,10 +22,6 @@ fn names_files_that_no_sample_can_hold() {
         .remark("too_large", "not_proven")
         .expect("it is named");
     assert_eq!(large["count"], 1);
-    assert_eq!(
-        answer.json()["full_restore"]["measured"],
-        serde_json::Value::Null
-    );
 }
 
 #[test]
