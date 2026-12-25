@@ -7,6 +7,7 @@ use crate::text;
 /// matches a directory covers everything in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pattern {
+    written: String,
     parts: Vec<Part>,
 }
 
@@ -52,7 +53,10 @@ impl Pattern {
                 byte => Part::Byte(byte),
             });
         }
-        Ok(Self { parts })
+        Ok(Self {
+            written: written.to_owned(),
+            parts,
+        })
     }
 
     /// Reads a pattern for names of series, where `*` matches anything.
@@ -71,7 +75,14 @@ impl Pattern {
                 }
             })
             .collect();
-        Ok(Self { parts })
+        Ok(Self {
+            written: written.to_owned(),
+            parts,
+        })
+    }
+
+    pub(crate) fn written(&self) -> &str {
+        &self.written
     }
 
     /// Whether the whole text matches.

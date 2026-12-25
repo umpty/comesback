@@ -16,8 +16,9 @@ use signal_hook::iterator::Signals;
 
 use crate::check::{Amount, Check, LiveFiles, Options};
 use crate::children::{self, Children, Stop};
-use crate::choose::{First, Limits};
-use crate::guard::{self, Guard, random};
+use crate::choose::Limits;
+use crate::demand::{Demands, Load, Requirement};
+use crate::guard::{self, Guard};
 use crate::history;
 use crate::pattern::Pattern;
 use crate::record::{self, Record};
@@ -40,8 +41,9 @@ const WATCH: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(10);
 
 const HELP: &str = "\
-Example:
+Examples:
   comesback check restic /srv/backup
+  comesback history
 
 Exit codes:
   0    everything that was checked is right
@@ -51,10 +53,50 @@ Exit codes:
   128  and the number of the signal that stopped it: 130 for Ctrl-C";
 
 const CHECK_HELP: &str = "\
-Example:
-  comesback check restic /srv/backup --max-age 1d";
+Repositories:
+  restic     as for restic, or RESTIC_REPOSITORY
+  borg       as for borg 1.2 and 1.4, or BORG_REPO
+  kopia      the configuration file of a connection, or the one kopia uses
+  tar        an archive, or a pattern such as '/backups/home-*.tar.gz', of which
+             the newest is checked. Needs --live to compare
+  directory  a mirror, or a pattern for several. Needs --live to compare
+Passwords come from where the program takes them. Nothing is ever asked.
+
+Snapshots of the same thing are a series, and the newest one of each is checked:
+HOST:PATHS for restic, the name of the archive with a star for its date for
+borg, and USER@HOST:PATH for kopia.
+
+In a PATTERN for files * and ? stay within one name, ** crosses directories, \\
+takes the next character as it is, and a directory stands for all in it.
+
+A command given with --run starts in the directory with the restored files. Its
+path is in COMESBACK_RESTORED.
+
+With --json every series is one line:
+  outcome       passed, failed, unfinished or planned
+  tool, repository, series
+  snapshot      id, label, time, age_seconds, files and bytes
+  restored      files, bytes, seconds, seed when it was given, and how many files
+                are equal to the live one, changed or gone since, or alone,
+                compared with nothing
+  full_restore  seconds, and measured, which is false for an estimate
+  coverage      files and bytes restored at least once in all runs, oldest, and
+                runs_left
+  met           what was demanded and is so: kind and message
+  problems      kind, message, count, paths, of which 1000 are listed at most,
+                and accept, the option that accepts it
+  not_proven    the same for what nobody can tell after this run
+
+Examples:
+  comesback check restic /srv/backup --max-age 1d --expect-missing /srv/cache
+  comesback check borg ssh://backup@host/./borg --quiet
+  comesback check restic --require '/var/dumps/*.sql,max-age=1d,min-size=1M'
+  comesback check kopia --load postgres:17=/var/dumps/app.dump";
 
 const HISTORY_HELP: &str = "\
+With --json every run is one line: the report of the check as it was, with five
+paths of each remark at most, and run, the time.
+
 Example:
   comesback history --limit 5";
 
@@ -121,7 +163,8 @@ struct CheckArguments {
     /// Size of the restored files together at most
     #[arg(long, value_name = "SIZE", default_value = "1G", value_parser = text::parse_size)]
     max_size: u64,
-    /// Pick the same files as an earlier run with this number
+    /// Pick files by this number alone: with the same one, the same files of a
+    /// snapshot are restored again, whatever other runs restored
     #[arg(long, value_name = "NUMBER")]
     seed: Option<u64>,
     /// Fail when the newest snapshot is older
@@ -134,6 +177,21 @@ struct CheckArguments {
     /// Compare nothing with live files
     #[arg(long)]
     no_live: bool,
+    /// Fail unless a file like this is in the snapshot and comes back. The newest
+    /// match counts. ,max-age=1d and ,min-size=1M behind it say more
+    #[arg(long, value_name = "PATTERN", value_parser = Requirement::parse)]
+    require: Vec<Requirement>,
+    /// Load a database from the backup: sqlite=PATTERN by itself, and
+    /// postgres:17=PATTERN, mysql:8.4=PATTERN or mariadb:11=PATTERN into a new
+    /// container
+    #[arg(long, value_name = "DATABASE", value_parser = Load::parse)]
+    load: Vec<Load>,
+    /// Run a command among the restored files, and fail when it fails
+    #[arg(long, value_name = "COMMAND")]
+    run: Vec<String>,
+    /// Restore these files too, for --run
+    #[arg(long, value_name = "PATTERN", value_parser = Pattern::path)]
+    also: Vec<Pattern>,
     /// Accept that these live files are not in the snapshot
     #[arg(long, value_name = "PATTERN", value_parser = Pattern::path)]
     expect_missing: Vec<Pattern>,
@@ -165,7 +223,7 @@ struct CheckArguments {
     /// Print nothing when everything is right
     #[arg(long, short)]
     quiet: bool,
-    /// Print every path, not only the first ones
+    /// Print up to 1000 paths where there are five otherwise
     #[arg(long, short)]
     verbose: bool,
     /// Colour the output
@@ -297,8 +355,7 @@ fn prepare(arguments: &CheckArguments) -> Result<Prepared, Stop> {
     } else {
         Some(RefCell::new(Record::open(&directory)?))
     };
-    let seed = random().map_err(Stop::io("no random numbers"))? >> 32;
-    let options = options(arguments, seed);
+    let options = options(arguments);
     let temporary = arguments
         .temporary
         .clone()
@@ -327,7 +384,7 @@ fn prepare(arguments: &CheckArguments) -> Result<Prepared, Stop> {
     })
 }
 
-fn options(arguments: &CheckArguments, seed: u64) -> Options {
+fn options(arguments: &CheckArguments) -> Options {
     Options {
         amount: if arguments.everything {
             Amount::Everything
@@ -337,12 +394,7 @@ fn options(arguments: &CheckArguments, seed: u64) -> Options {
                     files: arguments.max_files,
                     bytes: arguments.max_size,
                 },
-                seed: arguments.seed.unwrap_or(seed),
-                first: if arguments.seed.is_some() {
-                    First::Seed
-                } else {
-                    First::Unproven
-                },
+                seed: arguments.seed,
             }
         },
         accept_smaller: arguments.accept_smaller,
@@ -351,6 +403,12 @@ fn options(arguments: &CheckArguments, seed: u64) -> Options {
             Some(path) => LiveFiles::Below(path.clone()),
             None if arguments.no_live => LiveFiles::Ignored,
             None => LiveFiles::InPlace,
+        },
+        demands: Demands {
+            required: arguments.require.clone(),
+            loads: arguments.load.clone(),
+            also: arguments.also.clone(),
+            commands: arguments.run.clone(),
         },
         expect_missing: arguments.expect_missing.clone(),
         only: arguments.only.clone(),

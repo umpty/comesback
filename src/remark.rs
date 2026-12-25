@@ -13,6 +13,9 @@ pub(crate) struct Remark {
     pub(crate) message: String,
     pub(crate) count: u64,
     pub(crate) paths: Vec<String>,
+    /// The option that accepts it from now on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) accept: Option<&'static str>,
 }
 
 impl Remark {
@@ -22,6 +25,7 @@ impl Remark {
             message: message.into(),
             count: 1,
             paths: Vec::new(),
+            accept: None,
         }
     }
 
@@ -41,6 +45,11 @@ impl Remark {
         }
         remark.message = format!("{message}: {}", remark.count);
         remark
+    }
+
+    pub(crate) fn accepted_by(mut self, option: &'static str) -> Self {
+        self.accept = Some(option);
+        self
     }
 
     pub(crate) fn counted(mut self, count: u64) -> Self {

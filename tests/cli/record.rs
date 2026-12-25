@@ -78,6 +78,18 @@ fn over_time_everything_is_restored_once() {
 }
 
 #[test]
+fn a_dry_run_plans_what_the_next_run_does() {
+    let (place, repository) = backed_up();
+    for _ in 0..3 {
+        let limit = ["--max-files", "7"];
+        let planned = check(&place, &repository, &[&limit[..], &["--dry-run"]].concat()).json();
+        let done = check(&place, &repository, &limit).json();
+        assert_eq!(done["restored"]["files"], 7);
+        assert_eq!(done["restored"]["bytes"], planned["restored"]["bytes"]);
+    }
+}
+
+#[test]
 fn a_seed_picks_the_same_files_whatever_was_restored_before() {
     let (place, repository) = backed_up();
     let bytes = || {

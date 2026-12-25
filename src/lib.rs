@@ -10,6 +10,8 @@ mod choose;
 mod compare;
 mod compressed;
 mod coverage;
+mod database;
+mod demand;
 mod guard;
 mod history;
 mod live;

@@ -90,6 +90,8 @@ pub(crate) struct Past {
     /// Paths that did not come back in the last try.
     pub(crate) failed: HashSet<Key>,
     pub(crate) size: Option<Size>,
+    /// Another number for every run.
+    pub(crate) turn: u64,
 }
 
 /// What a run adds to what is known about a series.
@@ -199,7 +201,8 @@ impl Record {
             let Some((id, files, bytes)) = found else {
                 return Ok(Past::default());
             };
-            let mut past = Past::default();
+            let last: Option<i64> = connection.query_row("SELECT max(id) FROM run WHERE series = ?", [id], |row| row.get(0))?;
+            let mut past = Past { turn: last.unwrap_or(0).cast_unsigned(), ..Past::default() };
             let mut rows = connection.prepare("SELECT file, time FROM restored WHERE series = ?")?;
             for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
                 let (key, time) = row?;

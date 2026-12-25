@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::demand::Met;
 use crate::remark::Remark;
 use crate::text;
 
@@ -35,6 +36,8 @@ pub(crate) struct Report {
     pub(crate) restored: Option<RestoredReport>,
     pub(crate) full_restore: Option<FullRestore>,
     pub(crate) coverage: Option<Coverage>,
+    /// Demands of the user that were met.
+    pub(crate) met: Vec<Met>,
     pub(crate) problems: Vec<Remark>,
     pub(crate) not_proven: Vec<Remark>,
 }
@@ -107,6 +110,7 @@ impl Report {
             restored: None,
             full_restore: None,
             coverage: None,
+            met: Vec::new(),
             problems: Vec::new(),
             not_proven: Vec::new(),
         }
@@ -151,6 +155,11 @@ impl Report {
         if let Some(restored) = &self.restored {
             self.restored_text(&mut text, restored);
         }
+        let mut label = "as wanted";
+        for met in &self.met {
+            line(&mut text, label, &met.message);
+            label = "";
+        }
         if let Some(full) = &self.full_restore {
             let duration = text::duration(Duration::from_secs(full.seconds));
             let basis = if full.measured {
@@ -182,14 +191,14 @@ impl Report {
             return;
         }
         let took = Duration::try_from_secs_f64(restored.seconds).unwrap_or_default();
+        let took = match took.as_secs() {
+            0 => "less than 1 s".to_owned(),
+            _ => text::duration(took),
+        };
         line(
             text,
             "restored",
-            &format!(
-                "{files}, {} in {}",
-                text::size(restored.bytes),
-                text::duration(took)
-            ),
+            &format!("{files}, {} in {took}", text::size(restored.bytes)),
         );
         let parts: Vec<String> = [
             (restored.equal, "equal to the live file"),
@@ -210,19 +219,16 @@ impl Report {
 impl Coverage {
     fn text(&self, snapshot: &SnapshotReport) -> String {
         let mut text = format!(
-            "{}% of the files and {}% of the data restored at least once",
+            "{}% of the files, {}% of the data",
             text::percent(self.files, snapshot.files),
             text::percent(self.bytes, snapshot.bytes)
         );
         if let Some(day) = self.oldest.as_ref().and_then(|time| time.get(..10)) {
-            let _ = write!(text, ", the oldest on {day}");
+            let _ = write!(text, ", since {day}");
         }
         if let Some(runs) = self.runs_left {
-            let _ = write!(
-                text,
-                ". {} like this one for the rest",
-                text::count(runs, "more run", "more runs")
-            );
+            let runs = text::count(runs, "more run", "more runs");
+            let _ = write!(text, ". The rest takes about {runs} like this");
         }
         text
     }
@@ -250,6 +256,9 @@ fn remarks(text: &mut String, label: &str, remarks: &[Remark], all_paths: bool) 
             .saturating_sub(shown.min(remark.paths.len()) as u64);
         if !remark.paths.is_empty() && rest > 0 {
             line(text, "", &format!("  and {rest} more"));
+        }
+        if let Some(option) = remark.accept {
+            line(text, "", &format!("{option} accepts this"));
         }
     }
 }

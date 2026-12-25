@@ -274,11 +274,11 @@ impl Totals {
         }
         let mut missing = Missing::default();
         if !self.old.is_empty() {
-            missing.problems.push(Remark::about(
-                "not_in_snapshot",
-                "live paths that are older than the snapshot and not in it. --expect-missing PATH accepts one",
-                self.old,
-            ));
+            let message = "live paths that are not in the snapshot, though they are older";
+            let remark = Remark::about("not_in_snapshot", message, self.old);
+            missing
+                .problems
+                .push(remark.accepted_by("--expect-missing PATH"));
         }
         let mut note = |kind, message: &str, lines: Vec<String>| {
             if !lines.is_empty() {
