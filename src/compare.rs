@@ -12,7 +12,7 @@ use rustix::fs::OFlags;
 
 use crate::children::{Children, Stop};
 use crate::remark::{Item, Remark};
-use crate::snapshot::Entry;
+use crate::snapshot::{Entry, parents};
 use crate::source::{Restored, Source};
 use crate::text;
 use crate::tree::Tree;
@@ -46,6 +46,40 @@ pub(crate) struct Live {
     pub(crate) root: PathBuf,
     /// When the snapshot was made, in nanoseconds since 1970.
     pub(crate) since: i64,
+    /// What was not touched after this was there, as it is now, when the backup
+    /// began.
+    pub(crate) began: i64,
+}
+
+impl Live {
+    /// Whether a file is what the backup had to find.
+    fn is_settled(&self, path: &[u8], metadata: &Metadata) -> bool {
+        modified(metadata) < self.began
+            && changed(metadata) < self.began
+            && !parents(path).any(|parent| self.was_moved(parent))
+    }
+
+    /// Whether a directory got another name or a link another target since.
+    /// The dates of what is in it do not show that.
+    fn was_moved(&self, path: &[u8]) -> bool {
+        let path = self.root.join(OsStr::from_bytes(path));
+        let Ok(found) = path.symlink_metadata() else {
+            return true;
+        };
+        let is_new_link = found.is_symlink() && changed(&found) >= self.began;
+        is_new_link
+            || path.metadata().is_ok_and(|directory| {
+                changed(&directory) >= self.began && modified(&directory) < self.began
+            })
+    }
+}
+
+/// A live file next to a restored one.
+struct Beheld {
+    file: File,
+    metadata: Metadata,
+    /// Whether size and date are those of the snapshot.
+    is_same: bool,
 }
 
 enum Fault {
@@ -54,12 +88,15 @@ enum Fault {
     Size { found: u64 },
     Unreadable(io::Error),
     Differs,
+    Stale,
     Damaged(String),
 }
 
 enum Beside {
     Equal,
     Differs,
+    /// Another file, though the live one is older than the backup.
+    Stale,
     Changed,
     Gone,
     Unreadable(io::Error),
@@ -115,6 +152,11 @@ pub(crate) fn compare<'a>(
                 result.bad.push(entry);
                 continue;
             }
+            Ok(Beside::Stale) => {
+                faults.push((entry, Fault::Stale));
+                result.bad.push(entry);
+                continue;
+            }
             Err(fault) => {
                 faults.push((entry, fault));
                 result.bad.push(entry);
@@ -137,7 +179,7 @@ pub(crate) fn compare<'a>(
                     .unreadable
                     .push(Item::new(&entry.path).with(error.to_string()));
             }
-            Beside::Alone | Beside::Differs => result.alone += 1,
+            Beside::Alone | Beside::Differs | Beside::Stale => result.alone += 1,
         }
     }
     if let Some(trouble) = trouble {
@@ -202,6 +244,11 @@ fn in_words(faults: &[(&Entry, Fault)]) -> Vec<Remark> {
             "files that differ from the live ones, though size and date are the same",
             &|entry, fault| matches!(fault, Fault::Differs).then(|| name(entry)),
         ),
+        list(
+            "stale",
+            "files that are not the live ones, though those did not change since before the backup",
+            &|entry, fault| matches!(fault, Fault::Stale).then(|| name(entry)),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -222,12 +269,11 @@ fn check(
         Ok(file) => file,
         Err(error) => return Ok(Err(Fault::Unreadable(error))),
     };
-    let (mut beside, mut other) =
-        match live.map(|live| open_live(&live.root, path, entry, precision)) {
-            None => (Beside::Alone, None),
-            Some(Ok(opened)) => (Beside::Equal, Some(opened)),
-            Some(Err(beside)) => (beside, None),
-        };
+    let (mut beside, mut other) = match live.map(|live| open_live(live, path, entry, precision)) {
+        None => (Beside::Alone, None),
+        Some(Ok(opened)) => (Beside::Equal, Some(opened)),
+        Some(Err(beside)) => (beside, None),
+    };
     let (mut block, mut live_block) = (vec![0; BLOCK], vec![0; BLOCK]);
     let mut size = 0;
     loop {
@@ -237,7 +283,7 @@ fn check(
             Err(error) => return Ok(Err(Fault::Unreadable(error))),
         };
         size += read as u64;
-        if let Some((file, _)) = &mut other {
+        if let Some(Beheld { file, .. }) = &mut other {
             match read_full(file, &mut live_block) {
                 Ok(count) if live_block[..count] == block[..read] => {}
                 Ok(_) => beside = Beside::Differs,
@@ -254,33 +300,25 @@ fn check(
     if size != entry.size {
         return Ok(Err(Fault::Size { found: size }));
     }
-    if let (Some((file, before)), Some(live)) = (other, live) {
-        let after = file
-            .metadata()
-            .map_or_else(|_| Default::default(), |after| state(&after));
-        let touched = before
-            .ctime()
-            .saturating_mul(SECOND)
-            .saturating_add(before.ctime_nsec())
-            >= live.since;
+    if let (Some(beheld), Some(live)) = (other, live) {
+        let before = &beheld.metadata;
+        let after = beheld.file.metadata();
+        let is_untouched = after.is_ok_and(|after| state(&after) == state(before));
+        let is_different = matches!(beside, Beside::Differs);
         // A coarse date can stay the same in a file that was changed since. Then
         // the change shows in the time of the inode only.
-        if after != state(&before)
-            || matches!(beside, Beside::Differs) && precision >= SECOND && touched
-        {
+        let is_unclear = precision >= SECOND && changed(before) >= live.since;
+        if !is_untouched || is_different && is_unclear {
             beside = Beside::Changed;
+        } else if is_different && !beheld.is_same {
+            beside = Beside::Stale;
         }
     }
     Ok(Ok(beside))
 }
 
-fn open_live(
-    root: &Path,
-    path: &[u8],
-    entry: &Entry,
-    precision: i64,
-) -> Result<(File, Metadata), Beside> {
-    let path = root.join(OsStr::from_bytes(path));
+fn open_live(live: &Live, name: &[u8], entry: &Entry, precision: i64) -> Result<Beheld, Beside> {
+    let path = live.root.join(OsStr::from_bytes(name));
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(error)
@@ -298,8 +336,14 @@ fn open_live(
             && metadata.len() == entry.size
             && modified(metadata).abs_diff(entry.modified) < precision.unsigned_abs()
     };
-    if !same(&metadata) {
-        return Err(Beside::Changed);
+    let is_same = same(&metadata);
+    if !is_same {
+        if !live.is_settled(name, &metadata) {
+            return Err(Beside::Changed);
+        }
+        if !metadata.is_file() || metadata.len() != entry.size {
+            return Err(Beside::Stale);
+        }
     }
     if !is_on_disk(&metadata) {
         return Err(Beside::Unreadable(io::Error::other(
@@ -313,7 +357,11 @@ fn open_live(
         .open(&path)
         .and_then(|file| Ok((file.metadata()?, file)));
     match opened {
-        Ok((metadata, file)) if same(&metadata) => Ok((file, metadata)),
+        Ok((now, file)) if state(&now) == state(&metadata) => Ok(Beheld {
+            file,
+            metadata,
+            is_same,
+        }),
         Ok(_) => Err(Beside::Changed),
         Err(error) => Err(Beside::Unreadable(error)),
     }
@@ -333,6 +381,13 @@ pub(crate) fn modified(metadata: &Metadata) -> i64 {
         .mtime()
         .saturating_mul(SECOND)
         .saturating_add(metadata.mtime_nsec())
+}
+
+pub(crate) fn changed(metadata: &Metadata) -> i64 {
+    metadata
+        .ctime()
+        .saturating_mul(SECOND)
+        .saturating_add(metadata.ctime_nsec())
 }
 
 #[cfg(target_os = "macos")]

@@ -10,6 +10,7 @@ use jiff::Timestamp;
 
 use crate::children::Stop;
 use crate::compare::modified;
+use crate::live::born;
 use crate::pattern::Pattern;
 use crate::snapshot::Snapshot;
 use crate::text;
@@ -94,6 +95,9 @@ impl Place {
                 handle: id.to_owned(),
                 label: text::path(Path::new(path.file_name().unwrap_or(path.as_os_str()))),
                 time: timestamp(modified(&metadata)),
+                // An archive is dated by its end. When it was written in place,
+                // its birth is the beginning.
+                began: timestamp(born(&path).unwrap_or(i64::MAX).min(modified(&metadata))),
                 host: None,
                 roots: Vec::new(),
                 files: None,

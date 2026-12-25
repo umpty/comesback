@@ -82,6 +82,21 @@ fn a_required_file_has_to_be_there_and_recent() {
 }
 
 #[test]
+fn a_file_from_the_future_has_no_age() {
+    let place = backed_up(|place| {
+        let path = place.write("live/dump.sql", "x");
+        let date = std::time::SystemTime::now() + std::time::Duration::from_hours(48);
+        let file = fs::File::options().write(true).open(path).expect("a file");
+        file.set_modified(date).expect("a date");
+    });
+    let answer = check(&place, &["--require", "dump.sql"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    let answer = check(&place, &["--require", "dump.sql,max-age=1d"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(message(&answer, "required", "problems").contains("in the future"));
+}
+
+#[test]
 fn a_command_runs_among_the_restored_files() {
     let place = backed_up(Place::fill);
     let sample = ["--max-files", "1", "--seed", "1"];

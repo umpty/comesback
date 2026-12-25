@@ -41,7 +41,7 @@ pub(crate) fn path(path: &Path) -> String {
 /// passwords that addresses of repositories can hold.
 pub(crate) fn message(text: &str) -> String {
     let mut line = String::new();
-    for character in text.trim().chars() {
+    for character in without_colours(text.trim()).chars() {
         match character {
             '\t' => line.push(' '),
             character if is_unsafe(character) => line.extend(character.escape_default()),
@@ -49,6 +49,17 @@ pub(crate) fn message(text: &str) -> String {
         }
     }
     without_password(&line)
+}
+
+/// Leaves out what programs send to a terminal to colour their messages.
+fn without_colours(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|character: char| ('@'..='~').contains(&character));
+        result.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    result
 }
 
 /// Replaces the password in every `scheme://user:password@host`.
@@ -195,6 +206,7 @@ mod tests {
         assert_eq!(escape("\u{202e}gpj.exe".as_bytes()), "\\u{202e}gpj.exe");
         assert_eq!(escape(b"a\xffb"), "a\\xffb");
         assert_eq!(message(" a\tb\x1bc\n"), "a b\\u{1b}c");
+        assert_eq!(message("\x1b[1;31merror\x1b[0m: no\x1b["), "error: no");
     }
 
     #[test]

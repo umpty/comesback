@@ -179,3 +179,77 @@ fn finds_an_ignored_directory() {
         "{missing}"
     );
 }
+
+#[test]
+fn files_in_doubt_are_tried_again_until_they_come_back() {
+    let (place, repository) = backed_up();
+    flip(&by_size(&repository.join("p"))[0].1, 1_500_000);
+    let answer = place.check_json(&["kopia", "--no-live", "--everything"]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert!(answer.has("doubtful", "not_proven") || answer.has("not_reached", "not_proven"));
+    let coverage = answer.json()["coverage"]["files"]
+        .as_u64()
+        .expect("a number");
+    assert!(coverage < 49, "{answer:?}");
+    for seed in ["1", "2", "3"] {
+        let arguments = [
+            "kopia",
+            "--no-live",
+            "--max-files",
+            "1",
+            "--max-size",
+            "1M",
+            "--seed",
+            seed,
+        ];
+        let answer = place.check_json(&arguments);
+        assert_eq!(answer.code, Some(1), "{answer:?}");
+    }
+}
+
+#[test]
+fn files_that_kopia_could_not_read_do_not_pass() {
+    let (place, _) = connected();
+    let closed = place.path("live/docs/file3");
+    fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o0))
+        .expect("our own file");
+    if fs::read(&closed).is_ok() {
+        // Root reads everything.
+        return;
+    }
+    let live = place.path("live");
+    let live = live.to_str().expect("UTF-8");
+    let options = ["--no-auto-maintenance", NO_KEYRING];
+    let create = |place: &Place| {
+        let output = place
+            .command("kopia")
+            .args(["snapshot", "create", live])
+            .args(options)
+            .output();
+        output.expect("kopia starts").status.success()
+    };
+    assert!(!create(&place), "kopia says so itself");
+    let check = || place.check_json(&["kopia", "--no-live"]);
+    let answer = check();
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let ignore = ["policy", "set", live, "--ignore-file-errors=true"];
+    place.tool("kopia", &[&ignore[..], &options].concat());
+    assert!(create(&place), "kopia passes it over");
+    let answer = check();
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let unread = answer
+        .remark("backup_errors", "problems")
+        .expect("it is told");
+    assert_eq!(
+        (&unread["count"], &unread["accept"]),
+        (&1.into(), &"--expect-missing PATH".into())
+    );
+    let path = unread["items"][0]["name"]
+        .as_str()
+        .expect("a path")
+        .to_owned();
+    assert_eq!(path, format!("{live}/docs/file3"));
+    let answer = place.check_json(&["kopia", "--no-live", "--expect-missing", &path]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert!(answer.has("backup_errors", "not_proven"));
+}

@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::children::{Children, Stop};
-use crate::compare::{Live, modified};
+use crate::compare::{Live, changed, modified};
 use crate::pattern::Pattern;
 use crate::remark::{Item, Remark};
 use crate::snapshot::{Kind, Listing, parents};
@@ -341,13 +341,6 @@ fn of(path: &Path) -> Item {
     Item::new(path.as_os_str().as_bytes())
 }
 
-fn changed(metadata: &Metadata) -> i64 {
-    metadata
-        .ctime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(metadata.ctime_nsec())
-}
-
 /// Whether something was made after a time. Unknown on file systems that do not
 /// store it, and then the answer is no.
 fn born_after(path: &Path, time: i64) -> bool {
@@ -357,7 +350,7 @@ fn born_after(path: &Path, time: i64) -> bool {
 /// The standard library knows this in a static program for Linux only when the
 /// kernel is asked directly.
 #[cfg(target_os = "linux")]
-fn born(path: &Path) -> Option<i64> {
+pub(crate) fn born(path: &Path) -> Option<i64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     let found = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
     let known = StatxFlags::from_bits_retain(found.stx_mask).contains(StatxFlags::BTIME);
@@ -370,7 +363,7 @@ fn born(path: &Path) -> Option<i64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn born(path: &Path) -> Option<i64> {
+pub(crate) fn born(path: &Path) -> Option<i64> {
     let created = path
         .symlink_metadata()
         .and_then(|metadata| metadata.created())

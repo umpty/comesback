@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::check::CLOCK_DIFFERENCE;
 use crate::children::{Call, Children, Stop};
 use crate::database::{self, Database};
 use crate::pattern::Pattern;
@@ -54,6 +55,13 @@ impl Requirement {
     }
 
     fn fault(&self, entry: &Entry, now: i64) -> Option<String> {
+        let ahead = Duration::from_nanos(entry.modified.saturating_sub(now).max(0).unsigned_abs());
+        if self.max_age.is_some() && ahead.as_secs() > CLOCK_DIFFERENCE.unsigned_abs() {
+            return Some(format!(
+                "is dated {} in the future, so its age cannot be told",
+                text::duration(ahead)
+            ));
+        }
         let age = Duration::from_nanos(now.saturating_sub(entry.modified).max(0).unsigned_abs());
         if let Some(limit) = self.max_age.filter(|limit| age > *limit) {
             return Some(format!(

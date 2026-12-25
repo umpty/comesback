@@ -264,3 +264,67 @@ fn names_can_be_pasted_after_the_option() {
     let answer = check(&place, &repository, &["--expect-missing", &pattern]);
     assert_eq!(answer.code, Some(0), "{odd:?} {pattern} {answer:?}");
 }
+
+#[test]
+fn a_mirror_that_skipped_files_does_not_pass() {
+    let place = Place::new();
+    place.fill();
+    let copy = std::process::Command::new("cp")
+        .arg("-Rp")
+        .arg(place.path("live"))
+        .arg(place.path("mirror"))
+        .status();
+    assert!(copy.expect("cp is there").success());
+    std::thread::sleep(Duration::from_millis(2100));
+    place.write("live/docs/file3", "another size");
+    place.write("live/docs/file4", vec![b'x'; 4 * 97]);
+    std::thread::sleep(Duration::from_millis(2100));
+    // The next copy takes a new file and leaves out what changed.
+    place.write("live/docs/new", "new");
+    fs::copy(place.path("live/docs/new"), place.path("mirror/docs/new")).expect("a copy");
+    let (mirror, live) = (place.path("mirror"), place.path("live"));
+    let arguments = [
+        "directory",
+        mirror.to_str().expect("UTF-8"),
+        "--live",
+        live.to_str().expect("UTF-8"),
+    ];
+    let answer = place.check_json(&arguments);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert_eq!(
+        answer.remark("stale", "problems").expect("they are found")["count"],
+        2
+    );
+    assert_eq!(answer.json()["restored"]["changed"], 0);
+}
+
+#[test]
+fn a_backup_of_a_stale_tree_does_not_pass() {
+    let place = Place::new();
+    let stale = place.write("stale/files/one", "old");
+    // The live files are the same paths below another directory.
+    let stale = stale.to_str().expect("UTF-8").to_owned();
+    let live = place.write(&format!("root{stale}"), "new content");
+    std::thread::sleep(Duration::from_millis(2100));
+    let repository = place.path("repository").to_str().expect("UTF-8").to_owned();
+    let tree = place.path("stale").to_str().expect("UTF-8").to_owned();
+    place.tool("restic", &["init", "--quiet", "--repo", &repository]);
+    place.tool(
+        "restic",
+        &["--quiet", "--repo", &repository, "backup", &tree],
+    );
+    let root = place.path("root").to_str().expect("UTF-8").to_owned();
+    let answer = check(&place, &repository, &["--live", &root]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    assert_eq!(
+        answer.remark("stale", "problems").expect("it is found")["count"],
+        1
+    );
+    // A directory that took another name since is no evidence.
+    let files = live.parent().expect("a parent");
+    fs::rename(files, place.path("elsewhere")).expect("one disk");
+    fs::rename(place.path("elsewhere"), files).expect("one disk");
+    let answer = check(&place, &repository, &["--live", &root]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(answer.json()["restored"]["changed"], 1);
+}
