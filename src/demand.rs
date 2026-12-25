@@ -270,7 +270,7 @@ impl<'a> Selected<'a> {
         }
         let message = "dumps without a line that marks their end, so nobody can tell whether they were cut off";
         let is_told = !endless.is_empty();
-        let endless = Remark::about("dump_end", message, endless).lasting();
+        let endless = Remark::about("dump_end", message, endless).told();
         Ok(Verified {
             met,
             problems,

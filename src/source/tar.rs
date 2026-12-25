@@ -239,7 +239,7 @@ impl Source for Tar {
                 "sparse files in the format of pax, which are not unpacked here",
                 packed,
             );
-            listing.notes.push(remark.lasting());
+            listing.notes.push(remark.told());
         }
         Ok(listing)
     }

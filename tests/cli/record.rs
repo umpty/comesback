@@ -154,7 +154,9 @@ fn a_snapshot_that_lost_half_fails_until_it_is_accepted() {
         let answer = check(&place, &repository, &[]);
         assert_eq!(answer.code, Some(1), "{answer:?}");
         assert!(answer.has("shrunk", "problems"));
-        let emptied = answer.remark("emptied", "problems").expect("it is found");
+        let emptied = answer
+            .remark("empty_too", "not_proven")
+            .expect("it is found");
         assert!(
             emptied["items"][0]["name"]
                 .as_str()
@@ -175,7 +177,7 @@ fn the_first_run_looks_at_the_snapshot_before() {
     fs::remove_dir_all(place.path("live/docs")).expect("it is there");
     fs::create_dir(place.path("live/docs")).expect("a new directory");
     backup(&place, &repository);
-    let answer = check(&place, &repository, &[]);
+    let answer = check(&place, &repository, &["--no-live"]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
     assert!(answer.has("emptied", "problems"));
 }
@@ -339,7 +341,16 @@ fn a_file_that_always_changes_and_is_never_backed_up_is_missed() {
             answer
                 .remark("missing_again", "problems")
                 .expect("they are missed")["count"],
-            2
+            1
+        );
+        let replaced = answer
+            .remark("come_and_go", "not_proven")
+            .expect("it is named");
+        assert!(
+            replaced["items"][0]["name"]
+                .as_str()
+                .expect("a path")
+                .ends_with("replaced.db")
         );
     }
     assert_eq!(

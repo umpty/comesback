@@ -38,22 +38,37 @@ impl Size {
     }
 }
 
+/// A directory with what it held.
+pub(crate) fn held(path: &[u8], files: u64) -> Item {
+    Item::new(path).with(format!("{} before", text::count(files, "file", "files")))
+}
+
 /// What disappeared since the snapshot that is the measure.
 #[derive(Debug, Default)]
 pub(crate) struct Shrunk {
     pub(crate) problems: Vec<Remark>,
     /// Directories that were removed from the live files too.
     pub(crate) removed: Vec<Item>,
+    /// Directories that hold no live file either, and what they held.
+    pub(crate) empty: Vec<(Box<[u8]>, u64)>,
+}
+
+/// What the live files say about a directory that lost all of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Now {
+    /// It has files that were there, or there is nobody to ask.
+    Filled,
+    Empty,
+    Removed,
 }
 
 /// Looks for the loss of half of everything, or of all that was in one
-/// directory. `is_removed` tells whether a directory is no longer there among
-/// the live files either.
+/// directory. `look` asks the live files about a directory.
 pub(crate) fn shrunk(
     listing: &Listing,
     now: &Size,
     before: &Size,
-    is_removed: &dyn Fn(&[u8]) -> bool,
+    look: &dyn Fn(&[u8]) -> Now,
 ) -> Shrunk {
     let mut shrunk = Shrunk::default();
     if now.files < before.files.div_ceil(2) || now.bytes < before.bytes.div_ceil(2) {
@@ -81,16 +96,17 @@ pub(crate) fn shrunk(
     topmost.sort_unstable();
     // Where the directory above is gone too, a whole disk may be missing.
     let is_listed = |path: &[u8]| listing.positions.contains_key(path);
+    let is_above_listed = |path: &[u8]| parents(path).next().map_or(listing.has_top, is_listed);
     let (mut emptied, mut lost) = (Vec::new(), Vec::new());
     for (path, files) in topmost {
-        let files = text::count(files, "file", "files");
-        let item = Item::new(path).with(format!("{files} before"));
-        if is_listed(path) {
-            emptied.push(item);
-        } else if is_removed(path) && parents(path).next().is_some_and(is_listed) {
-            shrunk.removed.push(item);
-        } else {
-            lost.push(item);
+        let item = held(path, files);
+        match look(path) {
+            Now::Empty => shrunk.empty.push((path.into(), files)),
+            Now::Removed if !is_listed(path) && is_above_listed(path) => {
+                shrunk.removed.push(item);
+            }
+            _ if is_listed(path) => emptied.push(item),
+            _ => lost.push(item),
         }
     }
     for (kind, message, items) in [
@@ -143,7 +159,7 @@ mod tests {
         };
         let before = Size::of(&listing(39, &[]));
         let kinds = |now: &Listing| {
-            shrunk(now, &Size::of(now), &before, &|_| false)
+            shrunk(now, &Size::of(now), &before, &|_| Now::Filled)
                 .problems
                 .iter()
                 .map(|remark| remark.kind)
@@ -153,10 +169,10 @@ mod tests {
         assert_eq!(kinds(&listing(19, &["a", "a/b"])), [] as [&str; 0]);
         assert_eq!(kinds(&listing(18, &["a", "a/b"])), ["shrunk"]);
         let empty = listing(0, &["a", "a/b"]);
-        let found = shrunk(&empty, &Size::of(&empty), &before, &|_| false).problems;
+        let found = shrunk(&empty, &Size::of(&empty), &before, &|_| Now::Filled).problems;
         assert_eq!(found[1].items, [Item::new("a").with("39 files before")]);
         assert_eq!(kinds(&listing(0, &["y"])), ["shrunk", "lost"]);
-        let looks = |now: &Listing| shrunk(now, &Size::of(now), &before, &|_| true);
+        let looks = |now: &Listing| shrunk(now, &Size::of(now), &before, &|_| Now::Removed);
         let above = [entry("a", Kind::Directory, 0), entry("a/x", Kind::File, 90)];
         let removed = looks(&Listing::new(above, Twice::Refuse)).removed;
         assert_eq!(removed, [Item::new("a/b").with("39 files before")]);

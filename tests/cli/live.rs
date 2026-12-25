@@ -59,14 +59,15 @@ fn finds_an_excluded_directory() {
 fn finds_a_disk_that_was_not_mounted() {
     let place = Place::new();
     place.write("live/docs/file", "x");
-    fs::create_dir(place.path("live/photos")).expect("a new directory");
-    place.write("photos/a", "1");
-    place.write("photos/b", "2");
-    let repository = backed_up(&place, &[]);
-    fs::remove_dir(place.path("live/photos")).expect("it is empty");
-    fs::rename(place.path("photos"), place.path("live/photos")).expect("one disk");
-    // Files on a disk that is mounted later keep all their dates. A rename
-    // shows in the date of the directory only.
+    place.write("live/photos/a", "1");
+    place.write("live/photos/b", "2");
+    // The snapshot has the directory, as it is when no disk is mounted there.
+    let photos = place
+        .path("live/photos")
+        .to_str()
+        .expect("UTF-8")
+        .to_owned();
+    let repository = backed_up(&place, &["--exclude", &format!("{photos}/*")]);
     let answer = check(&place, &repository, &[]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
     let missing = answer
@@ -280,8 +281,8 @@ fn a_mirror_that_skipped_files_does_not_pass() {
     place.write("live/docs/file4", vec![b'x'; 4 * 97]);
     std::thread::sleep(Duration::from_millis(2100));
     // The next copy takes a new file and leaves out what changed.
-    place.write("live/docs/new", "new");
-    fs::copy(place.path("live/docs/new"), place.path("mirror/docs/new")).expect("a copy");
+    place.write("live/odd/new", "new");
+    fs::copy(place.path("live/odd/new"), place.path("mirror/odd/new")).expect("a copy");
     let (mirror, live) = (place.path("mirror"), place.path("live"));
     let arguments = [
         "directory",

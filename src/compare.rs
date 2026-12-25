@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use rustix::fs::OFlags;
 
 use crate::children::{Children, Stop};
+use crate::live::born;
+use crate::record::{Change, Key, file_key, path_key};
 use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, parents};
 use crate::source::{Restored, Source};
@@ -37,6 +39,10 @@ pub(crate) struct Compared<'a> {
     pub(crate) unreached: Vec<&'a Entry>,
     pub(crate) problems: Vec<Remark>,
     pub(crate) unreadable: Vec<Item>,
+    /// Not the live files, though those are older, below a changed directory.
+    pub(crate) unsettled: Vec<Item>,
+    /// The live version of every file that is another one now.
+    pub(crate) changes: Vec<(Key, Change)>,
 }
 
 /// The live files.
@@ -49,14 +55,72 @@ pub(crate) struct Live {
     /// What was not touched after this was there, as it is now, when the backup
     /// began.
     pub(crate) began: i64,
+    /// The directories above everything that was backed up.
+    pub(crate) above: HashSet<Vec<u8>>,
 }
 
 impl Live {
-    /// Whether a file is what the backup had to find.
-    fn is_settled(&self, path: &[u8], metadata: &Metadata) -> bool {
-        modified(metadata) < self.began
-            && changed(metadata) < self.began
-            && !parents(path).any(|parent| self.was_moved(parent))
+    /// The last moment at which a file, or a directory above it, was changed.
+    fn touched(&self, path: &[u8], metadata: &Metadata) -> i64 {
+        let own = modified(metadata).max(changed(metadata));
+        let above = parents(path).chain([&b""[..]]);
+        above.map(|parent| self.renamed(parent)).fold(own, i64::max)
+    }
+
+    /// Whether a directory above a path, or the path itself when it is one, was
+    /// changed after a time. A rename shows in the directory only, and so does
+    /// a new file in it.
+    pub(crate) fn is_below_changed(&self, path: &[u8], since: i64) -> bool {
+        let above = parents(path).chain([&b""[..]]);
+        above
+            .map(|parent| self.renamed(parent))
+            .any(|time| time >= since)
+    }
+
+    /// When a directory last got its name, at the latest.
+    ///
+    /// A new entry changes both dates of a directory, and a rename only one.
+    /// Above the backup, where others add and remove entries all day, only a
+    /// rename counts. In the backup both do: a file may have been added after
+    /// the rename.
+    fn renamed(&self, path: &[u8]) -> i64 {
+        let is_above = self.above.contains(path);
+        let path = self.root.join(OsStr::from_bytes(path));
+        let date = |found: io::Result<Metadata>| match found {
+            Ok(found) if is_above && changed(&found) <= modified(&found) => i64::MIN,
+            Ok(found) => changed(&found),
+            Err(_) => i64::MAX,
+        };
+        date(path.symlink_metadata()).max(date(path.metadata()))
+    }
+
+    /// Whether a directory is there, and no file below it was when the snapshot
+    /// was made. New ones may have come since.
+    pub(crate) fn was_empty(&self, path: &[u8]) -> bool {
+        let mut pending = vec![self.root.join(OsStr::from_bytes(path))];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return false;
+            };
+            for entry in entries {
+                let found = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+                let Ok((kind, entry)) = found else {
+                    return false;
+                };
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if born(&entry.path()).is_none_or(|born| born < self.since) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// A live file as it is now.
+    pub(crate) fn look(&self, path: &[u8]) -> Option<Metadata> {
+        let metadata = self.root.join(OsStr::from_bytes(path)).symlink_metadata();
+        metadata.ok().filter(Metadata::is_file)
     }
 
     /// Whether a directory is not there now. A name that the tool cannot tell
@@ -66,20 +130,6 @@ impl Live {
             .is_ok_and(|path| !path.contains(['?', char::REPLACEMENT_CHARACTER]));
         let found = self.root.join(OsStr::from_bytes(path)).symlink_metadata();
         is_exact && found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    }
-
-    /// Whether a directory got another name or a link another target since.
-    /// The dates of what is in it do not show that.
-    fn was_moved(&self, path: &[u8]) -> bool {
-        let path = self.root.join(OsStr::from_bytes(path));
-        let Ok(found) = path.symlink_metadata() else {
-            return true;
-        };
-        let is_new_link = found.is_symlink() && changed(&found) >= self.began;
-        is_new_link
-            || path.metadata().is_ok_and(|directory| {
-                changed(&directory) >= self.began && modified(&directory) < self.began
-            })
     }
 }
 
@@ -106,6 +156,9 @@ enum Beside {
     Differs,
     /// Another file, though the live one is older than the backup.
     Stale,
+    /// The same, below a directory that changed since. The live file may have
+    /// had another path.
+    Unsettled,
     Changed,
     Gone,
     Unreadable(io::Error),
@@ -180,7 +233,22 @@ pub(crate) fn compare<'a>(
         result.good.push(entry);
         match beside {
             Beside::Equal => result.equal += 1,
-            Beside::Changed => result.changed += 1,
+            Beside::Changed | Beside::Unsettled => {
+                result.changed += 1;
+                if matches!(beside, Beside::Unsettled) {
+                    result.unsettled.push(Item::new(&entry.path));
+                }
+                if let Some((live, now)) =
+                    live.and_then(|live| Some((live, live.look(&entry.path)?)))
+                {
+                    let change = Change {
+                        version: file_key(entry),
+                        modified: modified(&now),
+                        touched: live.touched(&entry.path, &now),
+                    };
+                    result.changes.push((path_key(&entry.path), change));
+                }
+            }
             Beside::Gone => result.gone += 1,
             Beside::Unreadable(error) => {
                 result.alone += 1;
@@ -278,6 +346,7 @@ fn check(
         Ok(file) => file,
         Err(error) => return Ok(Err(Fault::Unreadable(error))),
     };
+    let live = live.filter(|live| !is_rebuilt(live, path));
     let (mut beside, mut other) = match live.map(|live| open_live(live, path, entry, precision)) {
         None => (Beside::Alone, None),
         Some(Ok(opened)) => (Beside::Equal, Some(opened)),
@@ -326,6 +395,13 @@ fn check(
     Ok(Ok(beside))
 }
 
+/// SQLite makes this file anew from the log beside it, and writes to it without
+/// a trace in its date.
+fn is_rebuilt(live: &Live, path: &[u8]) -> bool {
+    path.strip_suffix(b"-shm")
+        .is_some_and(|database| live.look(database).is_some())
+}
+
 fn open_live(live: &Live, name: &[u8], entry: &Entry, precision: i64) -> Result<Beheld, Beside> {
     let path = live.root.join(OsStr::from_bytes(name));
     let metadata = match path.symlink_metadata() {
@@ -340,15 +416,13 @@ fn open_live(live: &Live, name: &[u8], entry: &Entry, precision: i64) -> Result<
         }
         Err(error) => return Err(Beside::Unreadable(error)),
     };
-    let same = |metadata: &Metadata| {
-        metadata.is_file()
-            && metadata.len() == entry.size
-            && modified(metadata).abs_diff(entry.modified) < precision.unsigned_abs()
-    };
-    let is_same = same(&metadata);
+    let is_same = metadata.is_file() && is_version(entry, &metadata, precision);
     if !is_same {
-        if !live.is_settled(name, &metadata) {
+        if modified(&metadata).max(changed(&metadata)) >= live.began {
             return Err(Beside::Changed);
+        }
+        if live.is_below_changed(name, live.began) {
+            return Err(Beside::Unsettled);
         }
         if !metadata.is_file() || metadata.len() != entry.size {
             return Err(Beside::Stale);
@@ -374,6 +448,12 @@ fn open_live(live: &Live, name: &[u8], entry: &Entry, precision: i64) -> Result<
         Ok(_) => Err(Beside::Changed),
         Err(error) => Err(Beside::Unreadable(error)),
     }
+}
+
+/// Whether size and date of a file are those in the snapshot.
+pub(crate) fn is_version(entry: &Entry, metadata: &Metadata, precision: i64) -> bool {
+    metadata.len() == entry.size
+        && modified(metadata).abs_diff(entry.modified) < precision.unsigned_abs()
 }
 
 fn state(metadata: &Metadata) -> (u64, i64, i64, i64) {

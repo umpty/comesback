@@ -35,7 +35,14 @@ impl Directory {
 
 /// Everything below a directory, and what could not be read.
 fn walk(root: &Path, tools: &Tools) -> Result<(Vec<Entry>, Vec<Item>), Stop> {
-    let (mut entries, mut unreadable) = (Vec::new(), Vec::new());
+    let top = Entry {
+        path: Box::default(),
+        kind: Kind::Directory,
+        size: 0,
+        modified: 0,
+        object: None,
+    };
+    let (mut entries, mut unreadable) = (vec![top], Vec::new());
     let mut pending: Vec<(PathBuf, Vec<u8>)> = vec![(root.to_owned(), Vec::new())];
     while let Some((directory, name)) = pending.pop() {
         tools.children.go_on()?;

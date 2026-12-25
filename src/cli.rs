@@ -193,7 +193,7 @@ struct CheckArguments {
     /// Restore these files too, for --run
     #[arg(long, value_name = "PATTERN", value_parser = Pattern::path)]
     also: Vec<Pattern>,
-    /// Accept that these live files are not in the snapshot
+    /// Accept that these live files are not in the snapshot, or are old there
     #[arg(long, value_name = "PATTERN", value_parser = Pattern::path)]
     expect_missing: Vec<Pattern>,
     /// Check only these series, such as 'web1:*'
