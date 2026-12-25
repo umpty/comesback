@@ -25,7 +25,7 @@ impl Size {
         let mut size = Self::default();
         for file in listing.files() {
             size.files += 1;
-            size.bytes += file.size;
+            size.bytes = size.bytes.saturating_add(file.size);
             for parent in parents(&file.path) {
                 *directories.entry(parent).or_default() += 1;
             }

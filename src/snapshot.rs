@@ -206,7 +206,7 @@ impl Listing {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.files().map(|entry| entry.size).sum()
+        total(self.files())
     }
 
     /// The topmost paths of the list, for tools that do not say what was
@@ -218,6 +218,11 @@ impl Listing {
             .map(|entry| entry.path.to_vec())
             .collect()
     }
+}
+
+/// The size of files together. A list can claim more than a number holds.
+pub(crate) fn total<'a>(files: impl Iterator<Item = &'a Entry>) -> u64 {
+    files.fold(0, |total, entry| total.saturating_add(entry.size))
 }
 
 /// The directories above a path, the nearest first.
