@@ -80,9 +80,9 @@ impl Source for Directory {
         self.place.name()
     }
 
-    /// Not every file system stores more than seconds.
+    /// Not every file system stores more than every second second.
     fn precision(&self) -> i64 {
-        SECOND
+        2 * SECOND
     }
 
     fn inventory(&self, tools: &Tools) -> Result<Inventory, Stop> {
@@ -101,6 +101,7 @@ impl Source for Directory {
             newest.roots = vec![Vec::new()];
             if let Some(last) = files.map(|entry| entry.modified).max() {
                 newest.time = newest.time.max(timestamp(last));
+                newest.began = newest.time;
             }
         }
         Ok(Inventory {

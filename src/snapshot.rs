@@ -25,6 +25,8 @@ pub(crate) struct Snapshot {
     /// What people call it.
     pub(crate) label: String,
     pub(crate) time: Timestamp,
+    /// When the program began to read the files, or shortly before.
+    pub(crate) began: Timestamp,
     /// The machine it was made on, when the tool knows.
     pub(crate) host: Option<String>,
     /// The paths that were backed up, as they are written in the list of
@@ -352,6 +354,7 @@ pub(crate) mod tests {
             handle: id.to_owned(),
             label: id.to_owned(),
             time: Timestamp::from_second(second).unwrap(),
+            began: Timestamp::from_second(second).unwrap(),
             host: None,
             roots: Vec::new(),
             files: None,

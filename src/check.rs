@@ -25,7 +25,9 @@ use crate::source::{Choice, Restored, Source, Tools};
 use crate::text;
 
 /// Clocks of two machines may differ this much.
-const CLOCK_DIFFERENCE: i64 = 300;
+pub(crate) const CLOCK_DIFFERENCE: i64 = 300;
+/// The clock of a file system is behind by up to this many nanoseconds.
+const CLOCK_STEP: i64 = 1_000_000_000;
 
 /// Where the live files are.
 #[derive(Debug, Clone)]
@@ -355,7 +357,14 @@ impl Check<'_> {
             files: listing.count(Kind::File),
             bytes: listing.bytes(),
         });
-        report.problems.extend(snapshot.problems.iter().cloned());
+        for problem in &snapshot.problems {
+            let list = if self.is_expected(problem) {
+                &mut report.not_proven
+            } else {
+                &mut report.problems
+            };
+            list.push(problem.clone());
+        }
         if listing.complete {
             report.problems.extend(empty_roots(snapshot, listing));
             let found = listing.count(Kind::File);
@@ -366,6 +375,20 @@ impl Check<'_> {
                 report.problems.push(Remark::new("wrong_count", message));
             }
         }
+    }
+
+    /// Whether the user knows every path in a remark to be missing.
+    fn is_expected(&self, remark: &Remark) -> bool {
+        let is_covered = |item: &Item| {
+            let path = item.name.trim_start_matches('/').as_bytes();
+            self.options
+                .expect_missing
+                .iter()
+                .any(|pattern| pattern.covers(path))
+        };
+        remark.count > 0
+            && remark.count == remark.items.len() as u64
+            && remark.items.iter().all(is_covered)
     }
 
     /// Compares the size with the last one that was right, or on the first run
@@ -456,13 +479,12 @@ impl Check<'_> {
             .iter()
             .map(|entry| path_key(&entry.path))
             .collect();
-        learned.failed = compared
-            .bad
-            .iter()
-            .map(|entry| path_key(&entry.path))
-            .collect();
         // What came back once and does not now is as if it never did.
-        learned.outdated = compared.bad.iter().map(|entry| file_key(entry)).collect();
+        let failed = [&compared.bad, &compared.doubtful, &compared.unreached];
+        for entry in failed.into_iter().flatten() {
+            learned.failed.push(path_key(&entry.path));
+            learned.outdated.push(file_key(entry));
+        }
         report.problems.extend(compared.problems);
         if !compared.doubtful.is_empty() {
             report.not_proven.push(Remark::about(
@@ -631,8 +653,9 @@ impl Check<'_> {
             (LiveFiles::InPlace, None) => Err("--live names the directory they are in".to_owned()),
         };
         let since = nanoseconds(snapshot.time);
+        let began = nanoseconds(snapshot.began).saturating_sub(CLOCK_STEP);
         found
-            .map(|root| Live { root, since })
+            .map(|root| Live { root, since, began })
             .map_err(|reason| {
                 let message = format!("nothing was compared with live files: {reason}");
                 report.not_proven.push(Remark::new("not_compared", message));

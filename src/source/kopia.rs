@@ -82,6 +82,8 @@ struct Summary {
     files: u64,
     #[serde(default, rename = "numFailed")]
     failed: u64,
+    #[serde(default, rename = "numIgnoredErrors")]
+    ignored: u64,
     #[serde(default)]
     errors: Vec<Failure>,
 }
@@ -408,9 +410,12 @@ impl Found {
             Some(found) => {
                 if let Some(summary) = found.summ {
                     files = Some(summary.files);
-                    if summary.failed > 0 {
+                    let unread = summary.failed.saturating_add(summary.ignored);
+                    if unread > 0 {
                         let lines = summary.errors.iter().map(|failure| {
-                            Item::new(&failure.path).with(text::message(&failure.error))
+                            let path = [&root[..], failure.path.as_bytes()].join(&b"/"[..]);
+                            Item::new([b"/", &path[..]].concat())
+                                .with(text::message(&failure.error))
                         });
                         problems.push(
                             Remark::about(
@@ -418,7 +423,8 @@ impl Found {
                                 "files that kopia could not read when it made the snapshot",
                                 lines,
                             )
-                            .counted(summary.failed),
+                            .counted(unread)
+                            .accepted_by("--expect-missing PATH"),
                         );
                     }
                 }
@@ -452,6 +458,7 @@ impl Found {
                 handle,
                 label,
                 time: self.start,
+                began: self.start,
                 host,
                 roots: vec![root],
                 files,

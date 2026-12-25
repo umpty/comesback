@@ -133,7 +133,7 @@ fn an_error_without_a_name_puts_every_file_in_doubt() {
         error
             .as_str()
             .expect("text")
-            .contains("bad \\u{1b}[31m luck"),
+            .contains("an error. restic says: bad  luck"),
         "{error}"
     );
     assert_eq!(

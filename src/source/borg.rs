@@ -176,9 +176,9 @@ impl Source for Borg {
         for archive in found.archives {
             // Borg cuts the date to seconds. A file that was made in that second
             // may be missing in the archive, and must not pass for a newer one.
-            let start =
-                time(&archive.start).and_then(|start| start.checked_add(LESS_THAN_A_SECOND).ok());
-            let Some(time) = start else {
+            let start = time(&archive.start)
+                .and_then(|start| Some((start, start.checked_add(LESS_THAN_A_SECOND).ok()?)));
+            let Some((began, time)) = start else {
                 problems.push(Remark::new(
                     "unreadable_snapshot",
                     format!("borg gives no date for {}", text::message(&archive.name)),
@@ -190,6 +190,7 @@ impl Source for Borg {
                 handle: archive.name.clone(),
                 label: text::message(&archive.name),
                 time,
+                began,
                 host: None,
                 roots: Vec::new(),
                 files: None,

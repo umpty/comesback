@@ -239,6 +239,7 @@ impl Source for Restic {
                     problems: Vec::new(),
                     label,
                     time: snapshot.time,
+                    began: snapshot.time,
                     host,
                     roots,
                 },
