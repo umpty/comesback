@@ -6,11 +6,14 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::demand::Met;
+use crate::pattern::quoted;
 use crate::remark::Remark;
 use crate::text;
 
-/// Paths shown with one remark unless all are asked for.
-const SHOWN_PATHS: usize = 5;
+/// Items shown with one remark unless all are asked for.
+const SHOWN_ITEMS: usize = 5;
+/// An option that takes the names, which are then written ready to be pasted.
+const PASTED: &str = " PATH";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,13 +90,13 @@ pub(crate) struct Coverage {
 }
 
 impl Report {
-    /// The report as JSON with a few paths only, to be kept.
+    /// The report as JSON with a few items only, to be kept.
     pub(crate) fn shortened(&self) -> serde_json::Result<String> {
         let mut value = serde_json::to_value(self)?;
         for list in ["problems", "not_proven"] {
             for remark in value[list].as_array_mut().into_iter().flatten() {
-                if let Some(paths) = remark["paths"].as_array_mut() {
-                    paths.truncate(SHOWN_PATHS);
+                if let Some(items) = remark["items"].as_array_mut() {
+                    items.truncate(SHOWN_ITEMS);
                 }
             }
         }
@@ -116,7 +119,7 @@ impl Report {
         }
     }
 
-    pub(crate) fn text(&self, all_paths: bool, colour: bool) -> String {
+    pub(crate) fn text(&self, all_items: bool, colour: bool) -> String {
         let mut text = String::new();
         let (word, code) = match self.outcome {
             Outcome::Passed => ("passed", "32"),
@@ -130,11 +133,15 @@ impl Report {
             word.to_owned()
         };
         let _ = write!(text, "{word}  {} {}", self.tool, self.repository);
-        if let Some(series) = &self.series {
+        if let Some(series) = self
+            .series
+            .as_ref()
+            .filter(|series| **series != self.repository)
+        {
             let _ = write!(text, "  {series}");
         }
         text.push('\n');
-        remarks(&mut text, "problem", &self.problems, all_paths);
+        remarks(&mut text, "problem", &self.problems, all_items);
         if let Some(snapshot) = &self.snapshot {
             let age = u64::try_from(snapshot.age_seconds).map(Duration::from_secs);
             let age = age.map_or_else(
@@ -176,7 +183,7 @@ impl Report {
         if let (Some(coverage), Some(snapshot)) = (&self.coverage, &self.snapshot) {
             line(&mut text, "in all runs", &coverage.text(snapshot));
         }
-        remarks(&mut text, "not proven", &self.not_proven, all_paths);
+        remarks(&mut text, "not proven", &self.not_proven, all_items);
         text
     }
 
@@ -238,23 +245,30 @@ fn line(text: &mut String, label: &str, value: &str) {
     let _ = writeln!(text, "  {label:<13} {value}");
 }
 
-fn remarks(text: &mut String, label: &str, remarks: &[Remark], all_paths: bool) {
+fn remarks(text: &mut String, label: &str, remarks: &[Remark], all_items: bool) {
     let mut label = label;
     for remark in remarks {
         line(text, label, &remark.message);
         label = "";
-        let shown = if all_paths {
-            remark.paths.len()
+        let shown = if all_items {
+            remark.items.len()
         } else {
-            SHOWN_PATHS
+            SHOWN_ITEMS
         };
-        for path in remark.paths.iter().take(shown) {
-            line(text, "", &format!("  {path}"));
+        for item in remark.items.iter().take(shown) {
+            let name = match remark.accept {
+                Some(option) if option.ends_with(PASTED) => quoted(item.name.as_bytes()),
+                _ => text::escape(item.name.as_bytes()),
+            };
+            match &item.detail {
+                Some(detail) => line(text, "", &format!("  {name}: {detail}")),
+                None => line(text, "", &format!("  {name}")),
+            }
         }
         let rest = remark
             .count
-            .saturating_sub(shown.min(remark.paths.len()) as u64);
-        if !remark.paths.is_empty() && rest > 0 {
+            .saturating_sub(shown.min(remark.items.len()) as u64);
+        if !remark.items.is_empty() && rest > 0 {
             line(text, "", &format!("  and {rest} more"));
         }
         if let Some(option) = remark.accept {

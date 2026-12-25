@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::{Call, Finished, Stop, read_line, summary};
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
 use crate::text;
 use crate::tree::Tree;
@@ -241,7 +241,7 @@ impl Source for Borg {
                     continue;
                 };
                 if !is_healthy {
-                    broken.push(text::escape(&entry.path));
+                    broken.push(Item::new(&entry.path));
                 }
                 // The size of a file with several names is given with the first.
                 if line.first() == Some(&b'h') {

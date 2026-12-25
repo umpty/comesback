@@ -15,6 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::children::{Call, Children, Finished, Stop, find};
 use crate::{compressed, text};
 
+const ENGINE: &str = "docker";
 /// What runs in the container.
 const SCRIPT: &str = include_str!("database.sh");
 /// How dumps of `PostgreSQL` start that only `pg_restore` can read.
@@ -183,15 +184,10 @@ fn dump(
     mut file: File,
     children: &Children,
 ) -> Result<Result<Content, String>, Stop> {
-    let engine = ["docker", "podman"]
-        .into_iter()
-        .find(|engine| find(engine).is_ok())
-        .ok_or_else(|| {
-            Stop::Failed(format!(
-                "{} needs docker or podman, and neither is installed",
-                server.image
-            ))
-        })?;
+    if find(ENGINE).is_err() {
+        let message = format!("{} needs docker, and it is not installed", server.image);
+        return Err(Stop::Failed(message));
+    }
     let mut result = None;
     let mut wrong = None;
     let unpacked = compressed::read(&mut file, children, |input| {
@@ -202,7 +198,7 @@ fn dump(
             "text"
         };
         let mut watched = Watched::new(input);
-        result = Some(contain(engine, server, format, &mut watched, children));
+        result = Some(contain(server, format, &mut watched, children));
         io::copy(&mut watched, &mut io::sink())?;
         wrong = cut_off(&watched.start, &watched.end);
         Ok(())
@@ -231,13 +227,12 @@ fn dump(
         _ => Err(Stop::Failed(format!(
             "{} cannot be used. {}",
             server.image,
-            finished.explain(engine)
+            finished.explain(ENGINE)
         ))),
     }
 }
 
 fn contain(
-    engine: &str,
     server: &Server,
     format: &str,
     input: &mut (dyn Read + Send),
@@ -248,7 +243,7 @@ fn contain(
     } else {
         "mysql"
     };
-    let call = Call::new(engine)?
+    let call = Call::new(ENGINE)?
         .arguments([
             "run",
             "--rm",

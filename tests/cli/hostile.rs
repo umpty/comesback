@@ -95,16 +95,12 @@ fn a_restore_that_goes_wrong_in_every_way_is_seen() {
     restic(&place, &list, restore);
     let answer = check(&place, &[]);
     assert_eq!(answer.code, Some(1), "{answer:?}");
-    let paths = |kind: &str| answer.remark(kind, "problems").expect("it is found")["paths"].clone();
+    let paths = |kind: &str| answer.remark(kind, "problems").expect("it is found")["items"].clone();
     assert_eq!(
         paths("wrong_size"),
-        serde_json::json!(["a/short: 1 B instead of 2 B"])
+        serde_json::json!([{"name": "a/short", "detail": "1 B instead of 2 B"}])
     );
-    let absent = [
-        "a/gone",
-        "a/link: something else than a file",
-        "a/pipe: something else than a file",
-    ];
+    let absent = ["\"a/gone\"", "\"a/link\"", "\"a/pipe\""];
     assert_eq!(
         paths("not_restored").as_array().expect("a list").len(),
         absent.len()

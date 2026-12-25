@@ -38,8 +38,8 @@ fn finds_an_excluded_directory() {
         .remark("not_in_snapshot", "problems")
         .expect("it is found");
     assert_eq!(
-        missing["paths"],
-        serde_json::json!([format!("{live}/mail  (2 files, 3 B)")])
+        missing["items"],
+        serde_json::json!([{"name": format!("{live}/mail"), "detail": "2 files, 3 B"}])
     );
     let answer = check(
         &place,
@@ -73,10 +73,10 @@ fn finds_a_disk_that_was_not_mounted() {
         .remark("not_in_snapshot", "problems")
         .expect("it is found");
     assert!(
-        missing["paths"][0]
+        missing["items"][0]["name"]
             .as_str()
             .expect("a path")
-            .ends_with("live/photos  (2 files, 2 B)")
+            .ends_with("live/photos")
     );
 }
 
@@ -154,7 +154,7 @@ fn a_change_without_a_trace_is_a_problem() {
     assert_eq!(answer.code, Some(1), "{answer:?}");
     let differs = answer.remark("differs", "problems").expect("it is found");
     assert!(
-        differs["paths"][0]
+        differs["items"][0]["name"]
             .as_str()
             .expect("a path")
             .ends_with("live/large")
@@ -218,4 +218,49 @@ fn reading_leaves_the_live_files_as_they_are() {
             .expect("the past")
             < Duration::from_secs(600)
     );
+}
+
+#[test]
+fn a_path_that_is_not_here_now_is_named() {
+    let place = Place::new();
+    place.fill();
+    let repository = backed_up(&place, &[]);
+    fs::rename(place.path("live"), place.path("elsewhere")).expect("one disk");
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(
+        answer.remark("absent", "not_proven").expect("it is named")["count"],
+        1
+    );
+    assert!(answer.has("not_compared", "not_proven"));
+    let answer = place.check(&["restic", &repository, "--live", "/nowhere"]);
+    assert_eq!(answer.code, Some(3), "{answer:?}");
+    assert!(
+        answer.errors.contains("/nowhere is not a directory"),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn names_can_be_pasted_after_the_option() {
+    let place = Place::new();
+    place.write("live/file", "x");
+    let odd = place.write("live/it's *odd*/one", "x");
+    let live = place.path("live").to_str().expect("UTF-8").to_owned();
+    let repository = backed_up(&place, &["--exclude", &format!("{live}/it*")]);
+    let text = place.check(&["restic", &repository]).text;
+    let found = text
+        .lines()
+        .find(|line| line.contains("odd"))
+        .expect("it is named")
+        .trim();
+    let pattern = found.split_once("': ").expect("a detail").0.to_owned() + "'";
+    let pasted = format!("printf %s {pattern}");
+    let output = std::process::Command::new("sh")
+        .args(["-c", &pasted])
+        .output()
+        .expect("a shell");
+    let pattern = String::from_utf8(output.stdout).expect("UTF-8");
+    let answer = check(&place, &repository, &["--expect-missing", &pattern]);
+    assert_eq!(answer.code, Some(0), "{odd:?} {pattern} {answer:?}");
 }

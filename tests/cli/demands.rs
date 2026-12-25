@@ -249,7 +249,7 @@ fn a_dump_has_to_load_into_a_new_server() {
 }
 
 #[test]
-fn a_dump_needs_a_program_for_containers() {
+fn a_dump_needs_docker() {
     let place = backed_up(|place| drop(place.write("live/a.sql", "x")));
     let (mirror, live) = (place.path("mirror"), place.path("live"));
     fs::create_dir(place.path("bin")).expect("a new directory");
@@ -268,5 +268,5 @@ fn a_dump_needs_a_program_for_containers() {
         .expect("it starts");
     let answer = answer(output);
     assert_eq!(answer.code, Some(3), "{answer:?}");
-    assert!(answer.text.contains("needs docker or podman"), "{answer:?}");
+    assert!(answer.text.contains("needs docker"), "{answer:?}");
 }

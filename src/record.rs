@@ -188,6 +188,16 @@ impl Record {
         result.map_err(|error| wrong(&self.path, &error))
     }
 
+    /// The names of all series that were checked in a repository.
+    pub(crate) fn series(&self, tool: &str, repository: &str) -> Result<Vec<String>, Stop> {
+        self.with(|connection| {
+            connection
+                .prepare("SELECT name FROM series WHERE tool = ? AND repository = ? ORDER BY name")?
+                .query_map([tool, repository], |row| row.get(0))?
+                .collect()
+        })
+    }
+
     /// Everything known about a series.
     pub(crate) fn past(&self, tool: &str, repository: &str, series: &str) -> Result<Past, Stop> {
         self.with(|connection| {

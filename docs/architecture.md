@@ -2,7 +2,7 @@
 
 ## Context
 
-The program is started by a person, cron or systemd. It starts the backup program of the user (`restic`, `borg`, `kopia`) and reads what it prints. It reads the live files, writes restored files into a new private directory, and removes them.
+The program is started by a person, cron or systemd. It starts the backup program of the user (`restic`, `borg`, `kopia`) and reads what it prints. It reads the live files, writes restored files into a new private directory, and removes them. For a dump it starts a server in a container with docker.
 
 ## Components
 
@@ -12,9 +12,13 @@ The program is started by a person, cron or systemd. It starts the backup progra
 | `check` | The order of one check, for one series after the other | all below |
 | `source` | One module per backup program: list snapshots, list files, restore | `children`, `snapshot` |
 | `snapshot` | Snapshots, series, lists of files, and refusing paths that lead outside | `remark` |
-| `choose` | Which files are restored this time | `snapshot` |
+| `choose`, `coverage` | Which files are restored this time, and what all runs restored | `snapshot`, `record` |
 | `compare` | Restored files against the list and the live files | `source`, `tree` |
 | `live` | Live files that should be in the snapshot and are not | `snapshot`, `pattern` |
+| `size` | How large a snapshot is, and what disappeared since the last good one | `snapshot` |
+| `demand`, `database` | What the user counts on: required files, databases that load, commands | `children`, `tree`, `compressed` |
+| `record`, `history` | What earlier runs restored, in SQLite | `snapshot`, `size` |
+| `compressed` | Reading compressed files through the program that made them | `children` |
 | `report`, `remark` | The answer as text and JSON | `text` |
 | `children` | Starting other programs, and stopping them with everything they started | `guard` |
 | `guard` | The private directory and the process that removes it | `tree` |
@@ -31,11 +35,18 @@ There are always two processes. The second one, the guard, waits for the first t
 
 Restored files are in `<temporary>/comesback-<random>/restored`, readable by the user only, for the length of a run.
 
+The record is one SQLite file, `record.db`, in the state directory, readable by the user only. Its version is in `user_version`, now 1. A program refuses a record of a newer version. It holds, for every series:
+
+- which versions of files were restored and when. A version is a path with a size and a date, stored as a hash;
+- which paths failed in the last try, stored as a hash. They are tried in every run until they come back;
+- how many files and bytes the last good snapshot had, and how many files each directory with 20 or more;
+- the last 1000 reports, with five items of each remark.
+
 ## Flows
 
-**A check.** Ask the backup program for its snapshots and put them into series. For the newest of each series: read the list of files, refuse unsafe paths, choose, check the free space, restore, compare each file with the list and the live file, search the live files for what is missing, report, remove.
+**A check.** Ask the backup program for its snapshots and put them into series. For the newest of each series: read the list of files, refuse unsafe paths, compare the size with the last good one, choose, check the free space, restore, compare each file with the list and the live file, load databases and run commands, search the live files for what is missing, write the record, report, remove.
 
-**A stop.** A signal, the time limit or a full disk gives the one reason. All programs of the run are killed as process groups, every step returns that reason, the guard removes the directory, and the exit code says why. When the program itself is killed, the pipe to the guard closes, and it does the same.
+**A stop.** A signal, the time limit or a full disk gives the one reason. All programs of the run are killed as process groups, every step returns that reason, the guard removes the directory, and the exit code says why. When the program itself is killed, the pipe to the guard closes, and it does the same. The script in a container reads the dump from its input and ends when that ends, so the container goes away too.
 
 ## Threats
 
@@ -45,6 +56,9 @@ The user, the backup program and this program are trusted. What is in the reposi
 |---|---|---|---|---|
 | The answer | A repository that lost data | The caches of the backup program on this machine | A restore that only works here | restic and Kopia run without their caches, or with new ones for a remote repository. Borg has none for reading |
 | The answer | Output of the backup program | Program to program | A file that came back damaged with the right size | An exit code other than 0 is a problem. The files it names are damaged, and every other file that cannot be compared is reported as doubtful, not as restored |
+| The answer | A sample that forgets | One run to the next | Damage that is found once and then missed for months | Paths that failed are in the record and in every later sample. A run that cannot write the record does not pass |
+| The answer | A dump | The backup to a server | A dump that was cut off and loads without an error | The last line that dump programs write has to be there, and a table with a row |
+| This machine | A dump with commands for the client, a damaged database file | Repository to this machine | Code that runs | A dump is loaded in a container without a network. SQLite opens a file in defensive mode, without trust in its schema |
 | The repository | Reading it | This program to the repository | A lock or a repaired index changes it | restic runs with `--no-lock`, Kopia with a read only copy of its configuration, Borg with `--bypass-lock`. Borg writes a new index when it finds the old one damaged, lock or not. So for a repository on this machine it gets a directory of its own, with links to the files of the repository, and writes there. What Borg remembers about repositories in the home of the user is copied, too |
 | Files outside the private directory | Names, links and devices in a snapshot | Repository to this machine | A restore that writes through a link or above its directory | Lists with `..`, or with a path below something that is not a directory, are cut, and the backup program then restores single files only. Devices are never restored. Every restored file is opened name by name without following a link |
 | Restored files | The temporary directory | Other users of the machine | Reading private data | A new directory with a random name for the user only, a mask for everything the programs create, and the guard that removes it |
@@ -53,14 +67,14 @@ The user, the backup program and this program are trusted. What is in the reposi
 | The disk | Sizes in a list that are wrong | Repository to this machine | A disk that fills up | The free space is checked before, and watched during a restore |
 | The time of a run | A repository that does not answer | Network | A job that hangs for ever | `--time-limit`, 12 hours unless changed |
 
-Out of scope: a backup program that was replaced by a hostile one, other processes of the same user, and data that remains on the disk after a file is removed.
+Out of scope: a hostile dump that forges the answer from inside its container, a backup program that was replaced by a hostile one, Borg on another machine that writes a new index there, other processes of the same user, and data that remains on the disk after a file is removed.
 
 ## Constraints
 
 Linux and macOS. The reference machine is an Apple M4 Max with an internal disk.
 
-| Budget | Target | Measured by |
-|---|---|---|
-| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
-| What a sample of 500 of 100,000 files takes on top of the time restic needs | under 5 s | `benches/budgets.rs` |
-| Memory with 1,000,000 files in a snapshot | under 600 MB | `benches/budgets.rs` |
+| Budget | Target | Measured by | Last measured on Linux |
+|---|---|---|---|
+| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` | 1 ms |
+| What a sample of 500 of 100,000 files takes on top of the time restic needs | under 5 s | `benches/budgets.rs` | 0.9 s |
+| Memory with 1,000,000 files in a snapshot | under 600 MB | `benches/budgets.rs` | 310 MB |

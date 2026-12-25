@@ -8,8 +8,8 @@ use std::path::Path;
 
 use crate::children::{Children, Stop};
 use crate::compare::{Live, modified};
-use crate::pattern::{Pattern, quoted};
-use crate::remark::Remark;
+use crate::pattern::Pattern;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Kind, Listing, parents};
 use crate::text;
 
@@ -48,13 +48,15 @@ struct Group {
 
 #[derive(Debug, Default)]
 struct Totals {
-    old: Vec<String>,
-    unclear: Vec<String>,
+    old: Vec<Item>,
+    unclear: Vec<Item>,
     new: u64,
     expected: u64,
-    caches: Vec<String>,
-    unreadable: Vec<String>,
-    volatile: Vec<String>,
+    caches: Vec<Item>,
+    unreadable: Vec<Item>,
+    volatile: Vec<Item>,
+    /// Paths that were backed up and are not here now.
+    absent: Vec<Item>,
 }
 
 impl Search<'_> {
@@ -72,8 +74,12 @@ impl Search<'_> {
             let path = self.live.root.join(std::ffi::OsStr::from_bytes(root));
             // A path that was given to the backup may be a link, as /home is on
             // some systems. Links below it are not followed.
-            let Ok(metadata) = fs::metadata(&path) else {
-                continue;
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    totals.absent.push(of(&path).with(error.to_string()));
+                    continue;
+                }
             };
             if metadata.is_dir() && seen.insert((metadata.dev(), metadata.ino())) {
                 self.directory(&path, root, metadata.dev(), &filled, &mut totals, children)?;
@@ -99,7 +105,7 @@ impl Search<'_> {
                 Err(error) => {
                     totals
                         .unreadable
-                        .push(format!("{}: {error}", text::path(&directory)));
+                        .push(of(&directory).with(error.to_string()));
                     continue;
                 }
             };
@@ -111,7 +117,7 @@ impl Search<'_> {
                     Err(error) => {
                         totals
                             .unreadable
-                            .push(format!("{}: {error}", text::path(&directory)));
+                            .push(of(&directory).with(error.to_string()));
                         continue;
                     }
                 };
@@ -180,7 +186,7 @@ impl Search<'_> {
             while let Some((directory, name, is_new, device)) = pending.pop() {
                 children.go_on()?;
                 if !covered(&name) && is_cache(&directory) {
-                    totals.caches.push(text::path(&directory));
+                    totals.caches.push(of(&directory));
                     continue;
                 }
                 let entries = match fs::read_dir(&directory) {
@@ -188,7 +194,7 @@ impl Search<'_> {
                     Err(error) => {
                         totals
                             .unreadable
-                            .push(format!("{}: {error}", text::path(&directory)));
+                            .push(of(&directory).with(error.to_string()));
                         continue;
                     }
                 };
@@ -222,11 +228,7 @@ impl Search<'_> {
         let count = group.old + group.unclear;
         if count > 0 {
             let what = text::count(count, "file", "files");
-            let line = format!(
-                "{}  ({what}, {})",
-                quoted(path.as_os_str().as_bytes()),
-                text::size(group.bytes)
-            );
+            let line = of(path).with(format!("{what}, {}", text::size(group.bytes)));
             if group.old > 0 {
                 totals.old.push(line);
             } else {
@@ -240,7 +242,7 @@ impl Search<'_> {
 /// Skips file systems in memory, and says so.
 fn is_out_of_question(path: &Path, metadata: &Metadata, device: u64, totals: &mut Totals) -> bool {
     if metadata.dev() != device && is_volatile(path) {
-        totals.volatile.push(text::path(path));
+        totals.volatile.push(of(path));
         return true;
     }
     false
@@ -270,7 +272,7 @@ impl Totals {
             &mut self.unreadable,
             &mut self.volatile,
         ] {
-            list.sort();
+            list.sort_by(|one, other| one.name.cmp(&other.name));
         }
         let mut missing = Missing::default();
         if !self.old.is_empty() {
@@ -280,7 +282,7 @@ impl Totals {
                 .problems
                 .push(remark.accepted_by("--expect-missing PATH"));
         }
-        let mut note = |kind, message: &str, lines: Vec<String>| {
+        let mut note = |kind, message: &str, lines: Vec<Item>| {
             if !lines.is_empty() {
                 missing.notes.push(Remark::about(kind, message, lines));
             }
@@ -289,6 +291,11 @@ impl Totals {
             "moved",
             "live paths that are not in the snapshot, and were moved or changed since",
             self.unclear,
+        );
+        note(
+            "absent",
+            "paths of the backup that are not on this machine now, so nothing was compared with them",
+            self.absent,
         );
         note(
             "caches",
@@ -328,6 +335,10 @@ impl Totals {
         }
         missing
     }
+}
+
+fn of(path: &Path) -> Item {
+    Item::new(path.as_os_str().as_bytes())
 }
 
 fn changed(metadata: &Metadata) -> i64 {

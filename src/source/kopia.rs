@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::{Call, Finished, Stop, read_line, summary};
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
 use crate::text;
 use crate::tree::Tree;
@@ -410,7 +410,7 @@ impl Found {
                     files = Some(summary.files);
                     if summary.failed > 0 {
                         let lines = summary.errors.iter().map(|failure| {
-                            text::message(&format!("{}: {}", failure.path, failure.error))
+                            Item::new(&failure.path).with(text::message(&failure.error))
                         });
                         problems.push(
                             Remark::about(

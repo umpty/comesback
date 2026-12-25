@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -188,14 +187,10 @@ fn a_hostile_archive_reaches_nothing_outside() {
     let place = Place::new();
     let kept = place.write("outside/kept", "as it was");
     let outside = kept.parent().expect("a parent");
-    // A path in this kind of archive has at most 100 bytes.
-    let short = PathBuf::from(format!("/tmp/comesback-test-{}", std::process::id()));
-    symlink(outside, &short).expect("a new link");
-    let archive = place.write("hostile.tar", hostile(text(&short)));
+    let archive = place.write("hostile.tar", hostile(text(outside)));
     let before = Fingerprint::of(outside);
     let answers =
         [&["--everything"][..], &[]].map(|more| check(&place, "tar", text(&archive), more));
-    fs::remove_file(&short).expect("our own link");
     before.assert_unchanged();
     for answer in answers {
         assert_eq!(answer.code, Some(1), "{answer:?}");

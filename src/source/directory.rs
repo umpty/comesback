@@ -14,9 +14,8 @@ use super::newest::{Place, timestamp};
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::Stop;
 use crate::compare::modified;
-use crate::remark::Remark;
+use crate::remark::{Item, Remark};
 use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
-use crate::text;
 use crate::tree::Tree;
 
 const SECOND: i64 = 1_000_000_000;
@@ -35,7 +34,7 @@ impl Directory {
 }
 
 /// Everything below a directory, and what could not be read.
-fn walk(root: &Path, tools: &Tools) -> Result<(Vec<Entry>, Vec<String>), Stop> {
+fn walk(root: &Path, tools: &Tools) -> Result<(Vec<Entry>, Vec<Item>), Stop> {
     let (mut entries, mut unreadable) = (Vec::new(), Vec::new());
     let mut pending: Vec<(PathBuf, Vec<u8>)> = vec![(root.to_owned(), Vec::new())];
     while let Some((directory, name)) = pending.pop() {
@@ -70,7 +69,7 @@ fn walk(root: &Path, tools: &Tools) -> Result<(Vec<Entry>, Vec<String>), Stop> {
             Ok(())
         };
         if let Err(error) = read() {
-            unreadable.push(format!("{}: {error}", text::path(&directory)));
+            unreadable.push(Item::new(directory.as_os_str().as_bytes()).with(error.to_string()));
         }
     }
     Ok((entries, unreadable))
