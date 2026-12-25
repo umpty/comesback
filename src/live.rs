@@ -1,5 +1,6 @@
 //! Live files that should be in the snapshot and are not.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
@@ -160,16 +161,11 @@ impl Search<'_> {
         if self.listing.positions.contains_key(name) {
             return true;
         }
-        match String::from_utf8_lossy(name) {
-            std::borrow::Cow::Borrowed(_) => false,
-            std::borrow::Cow::Owned(lossy) => {
-                self.listing.positions.contains_key(lossy.as_bytes())
-                    || self
-                        .listing
-                        .positions
-                        .contains_key(lossy.replace('\u{fffd}', "?").as_bytes())
-            }
-        }
+        ["\u{fffd}", "?"].into_iter().any(|replacement| {
+            let listed = text::replaced(name, replacement);
+            matches!(listed, Cow::Owned(_))
+                && self.listing.positions.contains_key(listed.as_bytes())
+        })
     }
 
     /// Looks at one path that is not in the snapshot, and at everything below.

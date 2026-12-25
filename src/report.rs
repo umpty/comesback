@@ -263,7 +263,9 @@ fn remarks(text: &mut String, label: &str, remarks: &[Remark], all_items: bool) 
         };
         for item in remark.items.iter().take(shown) {
             let name = match remark.accept {
-                Some(option) if option.ends_with(PASTED) => quoted(item.name.as_bytes()),
+                Some(option) if option.ends_with(PASTED) => {
+                    quoted(item.pattern.as_ref().unwrap_or(&item.name))
+                }
                 _ => text::escape(item.name.as_bytes()),
             };
             match &item.detail {

@@ -369,9 +369,12 @@ impl Check<'_> {
             .as_ref()
             .filter(|_| learned.good.len() == chosen.files.len())
         {
-            let all = (listing.count(Kind::File), listing.bytes());
-            report.full_restore =
-                full_restore(restored.took, listed, (done.files, done.bytes), all);
+            report.full_restore = full_restore(
+                restored.took,
+                listed,
+                (done.files, done.bytes),
+                listing.all(),
+            );
         }
         Ok(())
     }
@@ -381,13 +384,14 @@ impl Check<'_> {
         report.problems.append(&mut listing.problems);
         report.not_proven.append(&mut listing.notes);
         report.problems.extend(self.age(age));
+        let (files, bytes) = listing.all();
         report.snapshot = Some(SnapshotReport {
             id: snapshot.id.clone(),
             label: snapshot.label.clone(),
             time: snapshot.time.to_string(),
             age_seconds: age,
-            files: listing.count(Kind::File),
-            bytes: listing.bytes(),
+            files,
+            bytes,
         });
         for problem in &snapshot.problems {
             let list = if self.is_expected(problem) {
@@ -399,10 +403,9 @@ impl Check<'_> {
         }
         if listing.complete {
             report.problems.extend(empty_roots(snapshot, listing));
-            let found = listing.count(Kind::File);
-            if let Some(counted) = snapshot.files.filter(|counted| *counted != found) {
+            if let Some(counted) = snapshot.files.filter(|counted| *counted != files) {
                 let message = format!(
-                    "the snapshot has {counted} files by its own count, and its list has {found}"
+                    "the snapshot has {counted} files by its own count, and its list has {files}"
                 );
                 report.problems.push(Remark::new("wrong_count", message));
             }
@@ -552,7 +555,16 @@ impl Check<'_> {
             let remark = Remark::about("live_unreadable", message, compared.unreadable);
             report.not_proven.push(remark.lasting());
         }
-        if live.is_some() && compared.equal == 0 && !compared.good.is_empty() {
+        let good = compared.good.len() as u64;
+        if let Some(live) = live.filter(|_| good > 0 && compared.gone == good) {
+            let message = format!(
+                "no restored file is at its place below {}. When the paths in the backup start elsewhere, as those of a relative path do, name that directory with --live",
+                text::path(&live.root)
+            );
+            report
+                .not_proven
+                .push(Remark::new("not_compared", message).lasting());
+        } else if live.is_some() && compared.equal == 0 && good > 0 {
             report.not_proven.push(Remark::new(
                 "not_compared",
                 "no restored file still has its live file, so nothing was compared byte by byte",
@@ -597,10 +609,10 @@ impl Check<'_> {
             report.not_proven.push(Remark::new("run_without", message));
         }
         let place = self.guard.restored();
-        let (met, problems) =
-            selected.verify(demands, &place, &is_good, self.children, self.phase)?;
-        report.met = met;
-        report.problems.extend(problems);
+        let verified = selected.verify(demands, &place, &is_good, self.children, self.phase)?;
+        report.met = verified.met;
+        report.problems.extend(verified.problems);
+        report.not_proven.extend(verified.not_proven);
         Ok(())
     }
 
@@ -722,7 +734,7 @@ fn same_host(one: &str, other: &str) -> bool {
 /// Paths that were backed up and hold no file: a disk that was not mounted, for
 /// example.
 fn empty_roots(snapshot: &Snapshot, listing: &Listing) -> Vec<Remark> {
-    if listing.files().next().is_none() {
+    if listing.all().0 == 0 {
         return vec![Remark::new(
             "no_files",
             "the newest snapshot holds no file at all",
@@ -754,9 +766,10 @@ fn empty_roots(snapshot: &Snapshot, listing: &Listing) -> Vec<Remark> {
 
 fn unproven(listing: &Listing, chosen: &Chosen) -> Vec<Remark> {
     let mut unproven = Vec::new();
-    let left = listing.count(Kind::File) - chosen.files.len() as u64;
+    let (files, bytes) = listing.all();
+    let left = files - chosen.files.len() as u64;
     if left > 0 {
-        let left_bytes = listing.bytes() - chosen.bytes();
+        let left_bytes = bytes - chosen.bytes();
         let message = format!(
             "not restored this time: {}, {}",
             text::count(left, "file", "files"),

@@ -220,3 +220,52 @@ fn finds_an_excluded_directory() {
             .starts_with(excluded)
     );
 }
+
+#[test]
+fn paths_that_start_elsewhere_get_a_hint() {
+    let (place, _, name) = backed_up();
+    let archive = format!("{name}::relative");
+    let made = place
+        .command("borg")
+        .args(["create", &archive, "docs", "large"])
+        .current_dir(place.path("live"))
+        .status();
+    assert!(made.expect("borg starts").success());
+    let arguments = ["borg", &name, "--only", "relative"];
+    let answer = place.check_json(&arguments);
+    let hint = answer
+        .remark("not_compared", "not_proven")
+        .expect("it is told")["message"]
+        .clone();
+    assert!(
+        hint.as_str().expect("text").contains("--live"),
+        "{answer:?}"
+    );
+    let live = place.path("live");
+    let live = ["--live", live.to_str().expect("UTF-8")];
+    let answer = place.check_json(&[&arguments[..], &live].concat());
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(answer.json()["restored"]["gone"], 0);
+}
+
+#[test]
+fn names_that_borg_cannot_tell_apart_are_no_problem() {
+    let (place, _, name) = backed_up();
+    let odd = place.path("live/odd");
+    if [b"same\xe1", b"same\xe9"]
+        .iter()
+        .any(|name| fs::write(odd.join(OsStr::from_bytes(*name)), "x").is_err())
+    {
+        // macOS refuses such a name.
+        return;
+    }
+    create(&place, &name, "names", &[]);
+    let answer = place.check_json(&["borg", &name, "--only", "names"]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(
+        answer
+            .remark("unclear_names", "not_proven")
+            .expect("they are named")["count"],
+        2
+    );
+}

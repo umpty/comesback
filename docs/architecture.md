@@ -37,10 +37,15 @@ Restored files are in `<temporary>/comesback-<random>/restored`, readable by the
 
 The record is one SQLite file, `record.db`, in the state directory, readable by the user only. Its version is in `user_version`, now 1. A program refuses a record of a newer version. It holds, for every series:
 
-- which versions of files were restored and when. A version is a path with a size and a date, stored as a hash;
+- which version of every path came back last, and when. A version is a size and a date. Path and version are stored as hashes;
 - which paths failed in the last try, stored as a hash. They are tried in every run until they come back;
-- how many files and bytes the last good snapshot had, and how many files each directory with 20 or more;
+- which live paths were missing in which snapshot, stored as hashes. One that is missing in a second snapshot is a problem;
+- how many files and bytes the last good snapshot had, and the path and the number of files of each directory with 20 or more;
+- how much the last run left unproven, to tell whether runs keep up with changes;
+- which lasting gaps the user was told about, and when;
 - the last 1000 reports, with five items of each remark.
+
+The order of a sample: files that failed before, beyond all limits. Then in turns a path that was never restored and a changed one, the longest wait first. A coin decides which of the two begins, and the largest file that was never restored leads its queue, so that a file nearly as large as the sample finds room. Then unchanged files that came back before, the oldest first.
 
 ## Flows
 
@@ -55,9 +60,9 @@ The user, the backup program and this program are trusted. What is in the reposi
 | Asset | Entry point | Trust boundary | Threat | Defence |
 |---|---|---|---|---|
 | The answer | A repository that lost data | The caches of the backup program on this machine | A restore that only works here | restic and Kopia run without their caches, or with new ones for a remote repository. Borg has none for reading |
-| The answer | Output of the backup program | Program to program | A file that came back damaged with the right size | An exit code other than 0 is a problem. The files it names are damaged, and every other file that cannot be compared is reported as doubtful, not as restored |
+| The answer | Output of the backup program | Program to program | A file that came back damaged with the right size | An exit code other than 0 is a problem. The files it names are damaged, and every other file that cannot be compared is reported as doubtful, not as restored, and tried again in every later run |
 | The answer | A sample that forgets | One run to the next | Damage that is found once and then missed for months | Paths that failed are in the record and in every later sample. A run that cannot write the record does not pass |
-| The answer | A dump | The backup to a server | A dump that was cut off and loads without an error | The last line that dump programs write has to be there, and a table with a row |
+| The answer | A dump | The backup to a server | A dump that was cut off and loads without an error | Every dump that begins in a file has to end in it, an archive in the format of tar has to have its end, and there has to be a table with a row. Without such lines the end is not proven |
 | This machine | A dump with commands for the client, a damaged database file | Repository to this machine | Code that runs | A dump is loaded in a container without a network. SQLite opens a file in defensive mode, without trust in its schema |
 | The repository | Reading it | This program to the repository | A lock or a repaired index changes it | restic runs with `--no-lock`, Kopia with a read only copy of its configuration, Borg with `--bypass-lock`. Borg writes a new index when it finds the old one damaged, lock or not. So for a repository on this machine it gets a directory of its own, with links to the files of the repository, and writes there. What Borg remembers about repositories in the home of the user is copied, too |
 | Files outside the private directory | Names, links and devices in a snapshot | Repository to this machine | A restore that writes through a link or above its directory | Lists with `..`, or with a path below something that is not a directory, are cut, and the backup program then restores single files only. Devices are never restored. Every restored file is opened name by name without following a link |

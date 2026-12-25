@@ -246,3 +246,46 @@ fn a_mirror_is_compared_with_the_live_files() {
     let answer = place.check(&["directory", text(&place.path("live/large"))]);
     assert_eq!(answer.code, Some(3), "{answer:?}");
 }
+
+#[test]
+fn a_sparse_file_that_is_not_unpacked_counts_as_a_file() {
+    let place = Place::new();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut add = |name: &str, content: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, content)
+            .expect("memory");
+    };
+    add("one", b"x");
+    let facts = [
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "disk"),
+        ("GNU.sparse.realsize", "99"),
+    ];
+    let facts = facts.map(|(key, value)| (key, value.as_bytes()));
+    builder.append_pax_extensions(facts).expect("memory");
+    let mut header = tar::Header::new_ustar();
+    header.set_size(512);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "GNUSparseFile.0/disk", &[0; 512][..])
+        .expect("memory");
+    let archive = place.write("a.tar", builder.into_inner().expect("memory"));
+    let answer = place.check_json(&["tar", text(&archive)]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    let report = answer.json();
+    assert_eq!(
+        (&report["snapshot"]["files"], &report["snapshot"]["bytes"]),
+        (&2.into(), &100.into())
+    );
+    assert_eq!(report["coverage"]["files"], 1);
+    assert_eq!(
+        answer.remark("sparse", "not_proven").expect("it is named")["items"][0]["name"],
+        "disk"
+    );
+    assert!(!answer.has("not_files", "not_proven"));
+}

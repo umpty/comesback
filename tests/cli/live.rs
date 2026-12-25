@@ -328,3 +328,37 @@ fn a_backup_of_a_stale_tree_does_not_pass() {
     assert_eq!(answer.code, Some(0), "{answer:?}");
     assert_eq!(answer.json()["restored"]["changed"], 1);
 }
+
+#[test]
+fn the_pattern_for_a_name_that_cannot_be_written_works() {
+    use std::os::unix::ffi::OsStrExt;
+    let place = Place::new();
+    place.write("live/file", "x");
+    place.write("live/new\nline/one", "x");
+    let odd = std::ffi::OsStr::from_bytes(b"odd\xe9\x80");
+    let is_odd = fs::write(place.path("live").join(odd), "x").is_ok();
+    let live = place.path("live").to_str().expect("UTF-8").to_owned();
+    let options = [
+        "--exclude",
+        &format!("{live}/odd*"),
+        "--exclude",
+        &format!("{live}/new*"),
+    ];
+    let repository = backed_up(&place, &options);
+    let answer = check(&place, &repository, &[]);
+    assert_eq!(answer.code, Some(1), "{answer:?}");
+    let missing = answer
+        .remark("not_in_snapshot", "problems")
+        .expect("they are found");
+    let items = missing["items"].as_array().expect("a list");
+    assert_eq!(items.len(), if is_odd { 2 } else { 1 });
+    let mut options = Vec::new();
+    for item in items {
+        options.extend([
+            "--expect-missing",
+            item["pattern"].as_str().expect("a pattern"),
+        ]);
+    }
+    let answer = check(&place, &repository, &options);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+}

@@ -116,14 +116,14 @@ pub(crate) fn shrunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::Kind;
     use crate::snapshot::tests::entry;
+    use crate::snapshot::{Kind, Twice};
 
     #[test]
     fn counts_the_files_of_full_directories() {
         let files =
             (0..25).map(|number| entry(&format!("a/{}/f{number}", number % 2), Kind::File, 2));
-        let size = Size::of(&Listing::new(files, false));
+        let size = Size::of(&Listing::new(files, Twice::Refuse));
         assert_eq!((size.files, size.bytes), (25, 50));
         assert_eq!(
             size.directories,
@@ -138,7 +138,7 @@ mod tests {
             let directories = more.iter().map(|path| entry(path, Kind::Directory, 0));
             Listing::new(
                 directories.chain(files).chain([entry("x", Kind::File, 60)]),
-                false,
+                Twice::Refuse,
             )
         };
         let before = Size::of(&listing(39, &[]));
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(kinds(&listing(0, &["y"])), ["shrunk", "lost"]);
         let looks = |now: &Listing| shrunk(now, &Size::of(now), &before, &|_| true);
         let above = [entry("a", Kind::Directory, 0), entry("a/x", Kind::File, 90)];
-        let removed = looks(&Listing::new(above, false)).removed;
+        let removed = looks(&Listing::new(above, Twice::Refuse)).removed;
         assert_eq!(removed, [Item::new("a/b").with("39 files before")]);
         assert_eq!(looks(&listing(0, &["y"])).removed, []);
     }

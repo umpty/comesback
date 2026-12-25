@@ -254,3 +254,48 @@ fn sizes_that_no_disk_holds_are_not_restored() {
     }
     assert!(place.is_clean());
 }
+
+#[test]
+fn names_that_restic_cannot_tell_apart_are_no_problem_and_not_proven() {
+    let place = Place::new();
+    let entry = |name: &str| format!("{{\"path\":\"/a/{name}\",\"type\":\"file\",\"size\":2}}\n");
+    // A byte that is not UTF-8 comes as this character.
+    let list = [entry("odd\u{fffd}"), entry("odd\u{fffd}"), entry("good")].concat();
+    restic(&place, &list, "mkdir a; printf ok > a/good");
+    for _ in 0..2 {
+        let answer = check(&place, &[]);
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        let unclear = answer
+            .remark("unclear_names", "not_proven")
+            .expect("they are named");
+        assert_eq!(unclear["count"], 2);
+        let report = answer.json();
+        assert_eq!(
+            (&report["snapshot"]["files"], &report["coverage"]["files"]),
+            (&3.into(), &1.into())
+        );
+    }
+}
+
+#[test]
+fn every_byte_that_is_not_utf_8_is_one_character() {
+    let place = Place::new();
+    let (first, second) = (b"\xe2".as_slice(), b"\x82".as_slice());
+    let name = std::ffi::OsString::from(
+        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&[first, second].concat()),
+    );
+    if fs::write(place.path("live").join(&name), "x").is_err() {
+        // macOS refuses such a name.
+        return;
+    }
+    let repository = place.path("repository").to_str().expect("UTF-8").to_owned();
+    let live = place.path("live").to_str().expect("UTF-8").to_owned();
+    place.tool("restic", &["init", "--quiet", "--repo", &repository]);
+    place.tool(
+        "restic",
+        &["--quiet", "--repo", &repository, "backup", &live],
+    );
+    let answer = place.check_json(&["restic", &repository]);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
+    assert_eq!(answer.json()["restored"]["equal"], 1);
+}

@@ -83,8 +83,9 @@ With --json every series is one line:
   coverage      files and bytes restored at least once in all runs, oldest,
                 runs_left, and falls_behind when more changes than is restored
   met           what was demanded and is so: kind and message
-  problems      kind, message, count, items with a name and a detail, of which
-                1000 are listed at most, and accept, the option that accepts it
+  problems      kind, message, count, accept, the option that accepts it, and
+                items, 1000 at most, with name, detail, and a pattern when the
+                name is none
   not_proven    the same for what nobody can tell after this run
 
 Examples:

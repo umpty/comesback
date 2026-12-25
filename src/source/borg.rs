@@ -18,11 +18,13 @@ use serde::Deserialize;
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::{Call, Finished, Stop, read_line, summary};
 use crate::remark::{Item, Remark};
-use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
+use crate::snapshot::{Entry, Kind, Listing, Snapshot, Twice, nanoseconds, series};
 use crate::text;
 use crate::tree::Tree;
 
 const PROGRAM: &str = "borg";
+/// What Borg writes for a byte that is not UTF-8.
+const REPLACEMENT: &str = "?";
 const REPOSITORY: &str = "BORG_REPO";
 /// Borg rounds the date of a file to microseconds, up or down.
 const PRECISION: i64 = 2000;
@@ -259,7 +261,7 @@ impl Source for Borg {
                 raw[position].size = *size;
             }
         }
-        let mut listing = Listing::new(raw, false);
+        let mut listing = Listing::new(raw, Twice::Unclear(REPLACEMENT));
         if !broken.is_empty() {
             listing.problems.push(Remark::about(
                 "broken",
@@ -338,15 +340,10 @@ impl Source for Borg {
     }
 
     fn listed_name<'a>(&self, restored: &'a [u8]) -> Cow<'a, [u8]> {
-        if std::str::from_utf8(restored).is_ok() {
-            return Cow::Borrowed(restored);
+        match text::replaced(restored, REPLACEMENT) {
+            Cow::Borrowed(name) => Cow::Borrowed(name.as_bytes()),
+            Cow::Owned(name) => Cow::Owned(name.into_bytes()),
         }
-        let mut name = Vec::new();
-        for chunk in restored.utf8_chunks() {
-            name.extend_from_slice(chunk.valid().as_bytes());
-            name.extend(chunk.invalid().iter().map(|_| b'?'));
-        }
-        Cow::Owned(name)
     }
 
     fn is_repository(&self, path: &Path) -> bool {

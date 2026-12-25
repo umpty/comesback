@@ -13,10 +13,12 @@ use serde::Deserialize;
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::{Call, Finished, Stop, read_line, summary};
 use crate::remark::Remark;
-use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
+use crate::snapshot::{Entry, Kind, Listing, Snapshot, Twice, nanoseconds, series};
 use crate::text;
 
 const PROGRAM: &str = "restic";
+/// What restic writes for a byte that is not UTF-8.
+const REPLACEMENT: &str = "\u{fffd}";
 const REPOSITORY: &str = "RESTIC_REPOSITORY";
 const REPOSITORY_FILE: &str = "RESTIC_REPOSITORY_FILE";
 /// The most that one call gets in patterns as arguments.
@@ -286,7 +288,7 @@ impl Source for Restic {
             }
             Ok(())
         })?;
-        let mut listing = Listing::new(entries, false);
+        let mut listing = Listing::new(entries, Twice::Unclear(REPLACEMENT));
         if !finished.status.success() || odd.is_some() {
             let mut lines = said(&finished);
             lines.extend(odd.map(|line| text::message(&line)));
@@ -337,7 +339,7 @@ impl Source for Restic {
     }
 
     fn listed_name<'a>(&self, restored: &'a [u8]) -> Cow<'a, [u8]> {
-        match String::from_utf8_lossy(restored) {
+        match text::replaced(restored, REPLACEMENT) {
             Cow::Borrowed(name) => Cow::Borrowed(name.as_bytes()),
             Cow::Owned(name) => Cow::Owned(name.into_bytes()),
         }

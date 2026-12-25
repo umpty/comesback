@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::{Choice, Inventory, Restored, Source, Tools};
 use crate::children::{Call, Finished, Stop, read_line, summary};
 use crate::remark::{Item, Remark};
-use crate::snapshot::{Entry, Kind, Listing, Snapshot, nanoseconds, series};
+use crate::snapshot::{Entry, Kind, Listing, Snapshot, Twice, nanoseconds, series};
 use crate::text;
 use crate::tree::Tree;
 
@@ -308,7 +308,7 @@ impl Source for Kopia {
     fn list(&self, snapshot: &Snapshot, tools: &Tools) -> Result<Listing, Stop> {
         let root = snapshot.roots.first().cloned().unwrap_or_default();
         if let Some(entry) = &snapshot.single {
-            return Ok(Listing::new([entry.clone()], false));
+            return Ok(Listing::new([entry.clone()], Twice::Refuse));
         }
         let call = self
             .call(tools)?
@@ -338,7 +338,7 @@ impl Source for Kopia {
                 entry.path = path.into();
             }
         }
-        let mut listing = Listing::new(entries, false);
+        let mut listing = Listing::new(entries, Twice::Refuse);
         if !finished.status.success() {
             listing.complete = false;
             listing.problems.push(Remark::new(

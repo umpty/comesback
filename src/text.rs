@@ -1,5 +1,6 @@
 //! Sizes, durations and names, as people read and write them.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -31,7 +32,21 @@ pub(crate) fn escape(name: &[u8]) -> String {
     text
 }
 
-/// The same for a path of this machine.
+/// A name with something in place of every byte that is not UTF-8. Backup
+/// programs do this byte by byte.
+pub(crate) fn replaced<'a>(name: &'a [u8], replacement: &str) -> Cow<'a, str> {
+    if let Ok(name) = std::str::from_utf8(name) {
+        return Cow::Borrowed(name);
+    }
+    let mut text = String::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|_| replacement));
+    }
+    Cow::Owned(text)
+}
+
+/// The path of this machine as `escape` writes it.
 pub(crate) fn path(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     escape(path.as_os_str().as_bytes())
@@ -99,7 +114,7 @@ pub(crate) fn without_password(text: &str) -> String {
     result
 }
 
-fn is_unsafe(character: char) -> bool {
+pub(crate) fn is_unsafe(character: char) -> bool {
     character.is_control()
         || matches!(character, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
