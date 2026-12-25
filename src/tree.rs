@@ -74,6 +74,11 @@ impl Tree {
         }
     }
 
+    /// Creates the directories above a file.
+    pub(crate) fn make_parents(&mut self, path: &[u8]) -> io::Result<()> {
+        self.directory(split(path).0, true).map(drop)
+    }
+
     #[cfg(test)]
     /// Creates a file and the directories above it, for the owner only. A file
     /// that is there already is an error.

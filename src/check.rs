@@ -57,45 +57,57 @@ pub(crate) struct Check<'a> {
     pub(crate) phase: &'a dyn Fn(&str),
 }
 
-/// The series to check, problems with the repository, and the names of the
-/// other series.
-type Found = (Vec<Series>, Vec<Remark>, Vec<String>);
+/// What the repository holds, and which of it was asked for.
+struct Found {
+    wanted: Vec<Series>,
+    others: Vec<String>,
+    problems: Vec<Remark>,
+    notes: Vec<Remark>,
+}
 
 impl Check<'_> {
     /// Checks every series that was asked for, and hands over each answer as
     /// soon as it is there.
     pub(crate) fn run(&self, answer: &mut dyn FnMut(Report)) {
-        let (series, mut problems, skipped) = match self.series() {
+        let mut found = match self.series() {
             Ok(found) => found,
             Err(stop) => {
-                answer(self.stopped(None, &stop));
+                let mut report = self.report(None);
+                report
+                    .problems
+                    .push(Remark::new("stopped", stop.to_string()));
+                answer(report);
                 return;
             }
         };
-        if series.is_empty() {
+        if found.wanted.is_empty() {
             let mut report = self.report(None);
-            let message = if skipped.is_empty() {
+            let message = if found.others.is_empty() {
                 "the repository holds no snapshot".to_owned()
             } else {
-                format!("no series was asked for. There are: {}", skipped.join("; "))
+                format!(
+                    "no series was asked for. There are: {}",
+                    found.others.join("; ")
+                )
             };
-            report.problems.append(&mut problems);
+            report.problems = found.problems;
             report.problems.push(Remark::new("no_snapshot", message));
             report.outcome = Outcome::Failed;
             answer(report);
             return;
         }
-        for one in &series {
-            let mut report = self.report(Some(one.name.clone()));
-            report.problems.append(&mut problems);
-            if !skipped.is_empty() {
+        for series in &found.wanted {
+            let mut report = self.report(Some(series.name.clone()));
+            report.problems.append(&mut found.problems);
+            if !found.others.is_empty() {
                 report.not_proven.push(Remark::about(
                     "other_series",
                     "other series in the repository, not looked at",
-                    skipped.iter().cloned(),
+                    found.others.iter().cloned(),
                 ));
             }
-            let result = self.one(one, &mut report);
+            report.not_proven.extend(found.notes.iter().cloned());
+            let result = self.one(series, &mut report);
             let cleared = if self.options.dry_run {
                 Ok(())
             } else {
@@ -126,14 +138,6 @@ impl Check<'_> {
         report
     }
 
-    fn stopped(&self, series: Option<String>, stop: &Stop) -> Report {
-        let mut report = self.report(series);
-        report
-            .problems
-            .push(Remark::new("stopped", stop.to_string()));
-        report
-    }
-
     fn tools(&self) -> Tools<'_> {
         Tools {
             children: self.children,
@@ -154,11 +158,12 @@ impl Check<'_> {
                 (self.options.only.is_empty() || matches(&self.options.only))
                     && !matches(&self.options.skip)
             });
-        Ok((
+        Ok(Found {
             wanted,
-            inventory.problems,
-            others.into_iter().map(|series| series.name).collect(),
-        ))
+            others: others.into_iter().map(|series| series.name).collect(),
+            problems: inventory.problems,
+            notes: inventory.notes,
+        })
     }
 
     fn one(&self, series: &Series, report: &mut Report) -> Result<(), Stop> {
@@ -221,8 +226,16 @@ impl Check<'_> {
             files: listing.count(Kind::File),
             bytes: listing.bytes(),
         });
+        report.problems.extend(snapshot.problems.iter().cloned());
         if listing.complete {
             report.problems.extend(empty_roots(snapshot, listing));
+            let found = listing.count(Kind::File);
+            if let Some(counted) = snapshot.files.filter(|counted| *counted != found) {
+                let message = format!(
+                    "the snapshot has {counted} files by its own count, and its list has {found}"
+                );
+                report.problems.push(Remark::new("wrong_count", message));
+            }
         }
     }
 
@@ -279,6 +292,16 @@ impl Check<'_> {
                 "files that came back from a restore with an error, and could not be compared",
                 compared
                     .doubtful
+                    .iter()
+                    .map(|entry| text::escape(&entry.path)),
+            ));
+        }
+        if !compared.unreached.is_empty() {
+            report.not_proven.push(Remark::about(
+                "not_reached",
+                "files that did not come back, because the restore ended with an error",
+                compared
+                    .unreached
                     .iter()
                     .map(|entry| text::escape(&entry.path)),
             ));
@@ -517,4 +540,32 @@ fn full_restore(
         seconds: Duration::try_from_secs_f64(whole.ceil()).ok()?.as_secs(),
         measured: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_restore_is_estimated_from_enough_only() {
+        let seconds = Duration::from_secs;
+        let estimate = |took, listed, done, all| {
+            full_restore(seconds(took), seconds(listed), done, all)
+                .map(|full| (full.seconds, full.measured))
+        };
+        assert_eq!(estimate(7, 1, (5, 50), (5, 50)), Some((7, true)));
+        assert_eq!(estimate(12, 2, (10, 100), (100, 1000)), Some((102, false)));
+        // Many small files or few large ones: the worse of the two counts.
+        assert_eq!(estimate(12, 2, (10, 100), (20, 1000)), Some((102, false)));
+        assert_eq!(estimate(12, 2, (10, 100), (100, 200)), Some((102, false)));
+        assert_eq!(estimate(1, 1, (10, 100), (100, 10_000)), None);
+        assert_eq!(estimate(5, 1, (1, 0), (10, 100)), None);
+    }
+
+    #[test]
+    fn knows_this_machine_by_its_first_name() {
+        assert!(same_host("Web1.example.org", "web1"));
+        assert!(!same_host("web1", "web2"));
+        assert!(!same_host("", ""));
+    }
 }

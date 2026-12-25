@@ -11,6 +11,8 @@ use crate::guard::Guard;
 use crate::remark::Remark;
 use crate::snapshot::{Entry, Listing, Series, Snapshot};
 
+pub(crate) mod borg;
+pub(crate) mod kopia;
 pub(crate) mod restic;
 
 /// What every call to a backup program needs.
@@ -26,6 +28,7 @@ pub(crate) struct Inventory {
     pub(crate) series: Vec<Series>,
     /// Snapshots that could not be read, for example.
     pub(crate) problems: Vec<Remark>,
+    pub(crate) notes: Vec<Remark>,
 }
 
 /// What to restore.
@@ -51,8 +54,8 @@ pub(crate) trait Source {
     /// The repository in words, without a password.
     fn name(&self) -> String;
 
-    /// The steps in which this program stores the time of a change, in
-    /// nanoseconds.
+    /// How far the time of a change can be from the real one in the list of this
+    /// program, in nanoseconds: always less than this.
     fn precision(&self) -> i64;
 
     fn inventory(&self, tools: &Tools) -> Result<Inventory, Stop>;

@@ -33,6 +33,8 @@ pub(crate) struct Compared<'a> {
     pub(crate) bad: Vec<&'a Entry>,
     /// Neither: the program had an error without saying where.
     pub(crate) doubtful: Vec<&'a Entry>,
+    /// Not there, after such an error.
+    pub(crate) unreached: Vec<&'a Entry>,
     pub(crate) problems: Vec<Remark>,
     pub(crate) unreadable: Vec<String>,
 }
@@ -97,6 +99,10 @@ pub(crate) fn compare<'a>(
         children.go_on()?;
         let checked = match (restored.damaged.get(&entry.path), names.get(&*entry.path)) {
             (Some(message), _) => Err(Fault::Damaged(message.clone())),
+            (None, None) if trouble.is_some() => {
+                result.unreached.push(entry);
+                continue;
+            }
             (None, None) => Err(Fault::Missing),
             (None, Some((_, false))) => Err(Fault::NotAFile),
             (None, Some((path, true))) => {
@@ -261,7 +267,7 @@ fn check(
         // A coarse date can stay the same in a file that was changed since. Then
         // the change shows in the time of the inode only.
         if after != state(&before)
-            || matches!(beside, Beside::Differs) && precision > 1000 && touched
+            || matches!(beside, Beside::Differs) && precision >= SECOND && touched
         {
             beside = Beside::Changed;
         }
@@ -291,7 +297,7 @@ fn open_live(
     let same = |metadata: &Metadata| {
         metadata.is_file()
             && metadata.len() == entry.size
-            && cut(modified(metadata), precision) == cut(entry.modified, precision)
+            && modified(metadata).abs_diff(entry.modified) < precision.unsigned_abs()
     };
     if !same(&metadata) {
         return Err(Beside::Changed);
@@ -328,10 +334,6 @@ pub(crate) fn modified(metadata: &Metadata) -> i64 {
         .mtime()
         .saturating_mul(SECOND)
         .saturating_add(metadata.mtime_nsec())
-}
-
-fn cut(time: i64, precision: i64) -> i64 {
-    time.div_euclid(precision)
 }
 
 #[cfg(target_os = "macos")]

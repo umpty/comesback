@@ -5,7 +5,6 @@ use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::children::{Children, Stop};
 use crate::compare::{Live, modified};
@@ -186,7 +185,7 @@ impl Search<'_> {
     ) -> Result<(), Stop> {
         let mut group = Group::default();
         let mut expected = 0;
-        let is_new = !self.is_listed(name) && born_after(metadata, self.live.since);
+        let is_new = !self.is_listed(name) && born_after(path, self.live.since);
         let covered = |name: &[u8]| self.expected.iter().any(|pattern| pattern.covers(name));
         if metadata.is_file() {
             if covered(name) {
@@ -218,7 +217,7 @@ impl Search<'_> {
                     let mut name = name.clone();
                     name.push(b'/');
                     name.extend_from_slice(entry.file_name().as_bytes());
-                    let is_new = is_new || born_after(&metadata, self.live.since);
+                    let is_new = is_new || born_after(&entry.path(), self.live.since);
                     if metadata.is_dir() {
                         if !self.is_out_of_question(&entry.path(), &metadata, device, totals) {
                             pending.push((entry.path(), name, is_new, metadata.dev()));
@@ -346,13 +345,38 @@ fn changed(metadata: &Metadata) -> i64 {
 
 /// Whether something was made after a time. Unknown on file systems that do not
 /// store it, and then the answer is no.
-fn born_after(metadata: &Metadata, time: i64) -> bool {
-    metadata
-        .created()
-        .ok()
-        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
-        .and_then(|created| i64::try_from(created.as_nanos()).ok())
-        .is_some_and(|created| created >= time)
+fn born_after(path: &Path, time: i64) -> bool {
+    born(path).is_some_and(|born| born >= time)
+}
+
+/// The standard library knows this in a static program for Linux only when the
+/// kernel is asked directly.
+#[cfg(target_os = "linux")]
+fn born(path: &Path) -> Option<i64> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let found = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+    let known = StatxFlags::from_bits_retain(found.stx_mask).contains(StatxFlags::BTIME);
+    let time = found.stx_btime;
+    known.then(|| {
+        time.tv_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(time.tv_nsec.into())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn born(path: &Path) -> Option<i64> {
+    let created = path
+        .symlink_metadata()
+        .and_then(|metadata| metadata.created())
+        .ok()?;
+    i64::try_from(
+        created
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+    .ok()
 }
 
 fn is_cache(directory: &Path) -> bool {

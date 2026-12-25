@@ -2,7 +2,7 @@
 
 # comesback
 
-Proves that a restic backup can be restored, by restoring it and checking the result.
+Proves that a restic, BorgBackup or Kopia backup can be restored, by restoring it and checking the result.
 
 Not released yet.
 
@@ -18,9 +18,11 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/com
 
 ```sh
 comesback check restic /srv/backup
+comesback check borg ssh://backup@host/./borg
+comesback check kopia
 ```
 
-It takes the password from where restic does, restores a random sample of the newest snapshot into a private temporary directory, compares it with the live files, and removes it. The repository is only read.
+It takes the password from where the backup program does, restores a random sample of the newest snapshot into a private temporary directory, compares it with the live files, and removes it. The repository is only read.
 
 `comesback check --help` describes every option.
 
