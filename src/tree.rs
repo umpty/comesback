@@ -42,6 +42,15 @@ impl Tree {
         })
     }
 
+    /// Opens a directory of the user, whose path may go through links.
+    pub(crate) fn open_followed(path: &Path) -> io::Result<Self> {
+        let flags = DIRECTORY.difference(OFlags::NOFOLLOW);
+        Ok(Self {
+            root: rustix::fs::open(path, flags, Mode::empty())?,
+            last: None,
+        })
+    }
+
     /// Opens a file for reading. Pipes and devices are not waited for: look at
     /// the type of what is returned.
     pub(crate) fn file(&mut self, path: &[u8]) -> io::Result<File> {
@@ -79,7 +88,6 @@ impl Tree {
         self.directory(split(path).0, true).map(drop)
     }
 
-    #[cfg(test)]
     /// Creates a file and the directories above it, for the owner only. A file
     /// that is there already is an error.
     pub(crate) fn create(&mut self, path: &[u8]) -> io::Result<File> {

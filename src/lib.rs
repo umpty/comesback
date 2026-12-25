@@ -8,6 +8,7 @@ mod check;
 mod children;
 mod choose;
 mod compare;
+mod compressed;
 mod coverage;
 mod guard;
 mod history;

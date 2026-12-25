@@ -101,6 +101,8 @@ pub(crate) struct Listing {
     pub(crate) notes: Vec<Remark>,
     /// False when the tool could not read the whole list.
     pub(crate) complete: bool,
+    /// Whether the list has the directory that all paths start from.
+    pub(crate) has_top: bool,
     /// Whether the tool may restore everything by itself. Not with paths that
     /// were refused.
     pub(crate) safe: bool,
@@ -123,6 +125,7 @@ impl Listing {
                 continue;
             };
             if path.is_empty() {
+                listing.has_top = true;
                 continue;
             }
             entry.path = path;

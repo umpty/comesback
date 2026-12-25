@@ -19,12 +19,17 @@ pub(crate) fn coverage(
     now: Timestamp,
 ) -> Coverage {
     let good: HashSet<Key> = learned.good.iter().copied().collect();
+    let bad: HashSet<Key> = learned.outdated.iter().copied().collect();
     let mut current = HashSet::new();
     let (mut files, mut bytes, mut oldest) = (0, 0, None);
     let (mut new_files, mut new_bytes) = (0, 0);
     for entry in listing.files() {
         let key = file_key(entry);
-        let before = past.restored.get(&key).copied();
+        let before = past
+            .restored
+            .get(&key)
+            .copied()
+            .filter(|_| !bad.contains(&key));
         current.insert(key);
         let time = if good.contains(&key) {
             Some(now.as_second())
@@ -42,12 +47,10 @@ pub(crate) fn coverage(
         }
     }
     if listing.complete {
-        learned.outdated = past
-            .restored
-            .keys()
-            .filter(|key| !current.contains(*key))
-            .copied()
-            .collect();
+        let gone = past.restored.keys();
+        learned
+            .outdated
+            .extend(gone.filter(|key| !current.contains(*key)));
         if !past.failed.is_empty() {
             let paths: HashSet<Key> = listing.files().map(|entry| path_key(&entry.path)).collect();
             learned
