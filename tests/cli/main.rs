@@ -7,5 +7,6 @@ mod hostile;
 mod kopia;
 mod limits;
 mod live;
+mod record;
 mod restic;
 mod stopping;

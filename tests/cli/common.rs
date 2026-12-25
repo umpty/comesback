@@ -198,30 +198,54 @@ pub(crate) fn noise(length: usize) -> Vec<u8> {
 
 /// Everything that tells whether a tree was touched: names, sizes, dates and
 /// inodes.
-pub(crate) fn fingerprint(root: &Path) -> Vec<(PathBuf, u64, i64, i64, i64, i64, u64)> {
-    let mut all = Vec::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(path) = pending.pop() {
-        let metadata = path.symlink_metadata().expect("it is there");
-        if metadata.is_dir() {
-            pending.extend(
-                fs::read_dir(&path)
-                    .expect("a directory")
-                    .map(|entry| entry.expect("an entry").path()),
-            );
+#[derive(Clone)]
+pub(crate) struct Fingerprint {
+    root: PathBuf,
+    entries: Vec<(PathBuf, [i64; 6])>,
+}
+
+impl Fingerprint {
+    pub(crate) fn of(root: &Path) -> Self {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            let metadata = path.symlink_metadata().expect("it is there");
+            if metadata.is_dir() {
+                let inside = fs::read_dir(&path).expect("a directory");
+                pending.extend(inside.map(|entry| entry.expect("an entry").path()));
+            }
+            let size = metadata.len().cast_signed();
+            let inode = metadata.ino().cast_signed();
+            let (modified, changed) = (metadata.mtime(), metadata.ctime());
+            entries.push((
+                path,
+                [
+                    size,
+                    inode,
+                    modified,
+                    metadata.mtime_nsec(),
+                    changed,
+                    metadata.ctime_nsec(),
+                ],
+            ));
         }
-        all.push((
-            path,
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-            metadata.ino(),
-        ));
+        entries.sort();
+        Self {
+            root: root.to_owned(),
+            entries,
+        }
     }
-    all.sort();
-    all
+
+    pub(crate) fn assert_unchanged(&self) {
+        let now = Self::of(&self.root).entries;
+        let changed: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| !now.contains(entry))
+            .chain(now.iter().filter(|entry| !self.entries.contains(entry)))
+            .collect();
+        assert!(changed.is_empty(), "{changed:#?}");
+    }
 }
 
 /// Turns one byte around, whatever the permissions of the file.
@@ -239,11 +263,11 @@ pub(crate) fn flip(path: &Path, position: u64) {
 }
 
 /// All files below a directory with their sizes, the largest first.
-pub(crate) fn by_size(root: &Path) -> Vec<(u64, PathBuf)> {
-    let mut files: Vec<_> = fingerprint(root)
-        .into_iter()
-        .filter(|entry| entry.0.is_file())
-        .map(|entry| (entry.1, entry.0))
+pub(crate) fn by_size(root: &Path) -> Vec<(i64, PathBuf)> {
+    let entries = Fingerprint::of(root).entries.into_iter();
+    let mut files: Vec<_> = entries
+        .filter(|(path, _)| path.is_file())
+        .map(|(path, facts)| (facts[0], path))
         .collect();
     files.sort();
     files.reverse();

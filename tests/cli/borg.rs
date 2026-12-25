@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use crate::common::{Place, answer, by_size, fingerprint, flip, noise};
+use crate::common::{Fingerprint, Place, answer, by_size, flip, noise};
 
 fn backed_up() -> (Place, PathBuf, String) {
     let place = Place::new();
@@ -48,14 +48,14 @@ fn restores_everything_and_changes_nothing() {
         .expect("it is there")
         .count()
         + 43;
-    let before = fingerprint(&repository);
+    let before = Fingerprint::of(&repository);
     for arguments in [&["--everything"][..], &["--max-files", "1000"]] {
         let answer = place.check_json(&[&["borg", &name], arguments].concat());
         assert_eq!(answer.code, Some(0), "{answer:?}");
         assert_eq!(answer.json()["series"], "home-*");
         assert_eq!(answer.json()["restored"]["equal"], files, "{answer:?}");
     }
-    assert_eq!(fingerprint(&repository), before);
+    before.assert_unchanged();
     assert!(place.is_clean());
 }
 
@@ -72,10 +72,10 @@ fn a_damaged_or_lost_index_is_not_repaired() {
         .expect("an index");
     flip(&index, 200);
     for _ in 0..2 {
-        let before = fingerprint(&repository);
+        let before = Fingerprint::of(&repository);
         let answer = place.check_json(&["borg", &name]);
         assert_eq!(answer.code, Some(0), "{answer:?}");
-        assert_eq!(fingerprint(&repository), before);
+        before.assert_unchanged();
         let _ = fs::remove_file(&index);
     }
 }
@@ -84,9 +84,9 @@ fn a_damaged_or_lost_index_is_not_repaired() {
 fn what_borg_remembers_stays_as_it_is() {
     let (place, _, name) = backed_up();
     let known = place.path("home/.config/borg");
-    let before = fingerprint(&known);
+    let before = Fingerprint::of(&known);
     assert_eq!(place.check(&["borg", &name]).code, Some(0));
-    assert_eq!(fingerprint(&known), before);
+    before.assert_unchanged();
     create(&place, &name, "home-2026-12-25", &[]);
 }
 

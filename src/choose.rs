@@ -1,5 +1,6 @@
 //! Which files are restored this time.
 
+use crate::record::{Past, file_key, path_key};
 use crate::snapshot::Entry;
 
 /// The most that a sample may hold.
@@ -12,8 +13,10 @@ pub(crate) struct Limits {
 #[derive(Debug, Default)]
 pub(crate) struct Chosen<'a> {
     pub(crate) files: Vec<&'a Entry>,
-    /// Files that no sample can hold.
+    /// Files that no sample can hold and that were never restored.
     pub(crate) too_large: Vec<&'a Entry>,
+    /// Files that failed before, and that no sample can hold.
+    pub(crate) not_retried: Vec<&'a Entry>,
 }
 
 impl Chosen<'_> {
@@ -22,34 +25,57 @@ impl Chosen<'_> {
     }
 }
 
-/// Picks files in an order that only the seed and their paths decide, so the
-/// same seed picks the same files of a snapshot on every machine.
+/// What comes first in a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum First {
+    /// Files that were never restored, then the ones longest ago.
+    Unproven,
+    /// Only the seed counts.
+    Seed,
+}
+
+/// Picks files in an order that the seed and their paths decide, so the same
+/// seed picks the same files of a snapshot on every machine. Files that failed
+/// before are always added, or the next run would forget them.
 pub(crate) fn sample<'a>(
     files: impl Iterator<Item = &'a Entry>,
     seed: u64,
     limits: Limits,
+    past: &Past,
+    first: First,
 ) -> Chosen<'a> {
     let mut chosen = Chosen::default();
     let mut ranked = Vec::new();
     for entry in files {
-        if entry.size > limits.bytes {
+        let fits = entry.size <= limits.bytes;
+        if past.failed.contains(&path_key(&entry.path)) {
+            let list = if fits {
+                &mut chosen.files
+            } else {
+                &mut chosen.not_retried
+            };
+            list.push(entry);
+            continue;
+        }
+        let restored = past.restored.get(&file_key(entry)).copied();
+        if fits {
+            let turn = if first == First::Seed { None } else { restored };
+            ranked.push((turn, rank(seed, &entry.path), entry));
+        } else if restored.is_none() {
             chosen.too_large.push(entry);
-        } else {
-            ranked.push((rank(seed, &entry.path), entry));
         }
     }
     ranked.sort_unstable_by(|one, other| {
-        one.0
-            .cmp(&other.0)
-            .then_with(|| one.1.path.cmp(&other.1.path))
+        (one.0, one.1, &one.2.path).cmp(&(other.0, other.1, &other.2.path))
     });
-    let mut bytes = 0_u64;
-    for (_, entry) in ranked {
-        if chosen.files.len() as u64 == limits.files {
+    let (mut count, mut bytes) = (0, 0_u64);
+    for (_, _, entry) in ranked {
+        if count == limits.files {
             break;
         }
         if bytes + entry.size <= limits.bytes {
             bytes += entry.size;
+            count += 1;
             chosen.files.push(entry);
         }
     }
@@ -79,19 +105,33 @@ mod tests {
             .collect()
     }
 
+    fn by_seed(files: &[Entry], seed: u64, limits: Limits) -> Chosen<'_> {
+        sample(
+            files.iter(),
+            seed,
+            limits,
+            &Past::default(),
+            First::Unproven,
+        )
+    }
+
+    fn files(count: u32) -> Vec<Entry> {
+        (0..count)
+            .map(|number| entry(&format!("f{number}"), Kind::File, 1))
+            .collect()
+    }
+
     #[test]
     fn the_seed_decides_and_not_the_order_of_the_list() {
-        let mut files: Vec<_> = (0..100)
-            .map(|number| entry(&format!("f{number}"), Kind::File, 1))
-            .collect();
+        let mut files = files(100);
         let limits = Limits {
             files: 10,
             bytes: 1000,
         };
-        let one = names(&sample(files.iter(), 7, limits));
+        let one = names(&by_seed(&files, 7, limits));
         files.reverse();
-        assert_eq!(names(&sample(files.iter(), 7, limits)), one);
-        assert_ne!(names(&sample(files.iter(), 8, limits)), one);
+        assert_eq!(names(&by_seed(&files, 7, limits)), one);
+        assert_ne!(names(&by_seed(&files, 8, limits)), one);
         assert_eq!(one.len(), 10);
     }
 
@@ -104,8 +144,8 @@ mod tests {
             entry("d", Kind::File, 101),
         ];
         for seed in 0..20 {
-            let chosen = sample(
-                files.iter(),
+            let chosen = by_seed(
+                &files,
                 seed,
                 Limits {
                     files: 10,
@@ -115,6 +155,76 @@ mod tests {
             assert_eq!(chosen.files.len(), 2);
             assert_eq!(chosen.bytes(), 90);
             assert_eq!(chosen.too_large[0].path[..], *b"d");
+        }
+    }
+
+    #[test]
+    fn every_file_gets_its_turn_before_one_comes_back() {
+        let files = files(95);
+        let limits = Limits {
+            files: 10,
+            bytes: 1000,
+        };
+        let mut past = Past::default();
+        for run in 0..10 {
+            let chosen = sample(files.iter(), run, limits, &past, First::Unproven);
+            let new = chosen
+                .files
+                .iter()
+                .filter(|entry| !past.restored.contains_key(&file_key(entry)))
+                .count();
+            assert_eq!(new, if run == 9 { 5 } else { 10 });
+            past.restored.extend(
+                chosen
+                    .files
+                    .iter()
+                    .map(|entry| (file_key(entry), run.cast_signed())),
+            );
+        }
+        // Now the oldest come first.
+        let chosen = sample(files.iter(), 99, limits, &past, First::Unproven);
+        let ages: Vec<i64> = chosen
+            .files
+            .iter()
+            .map(|entry| past.restored[&file_key(entry)])
+            .collect();
+        assert!(ages.iter().all(|age| *age <= 1), "{ages:?}");
+        let by_seed = names(&sample(files.iter(), 7, limits, &past, First::Seed));
+        assert_eq!(
+            by_seed,
+            names(&sample(
+                files.iter(),
+                7,
+                limits,
+                &Past::default(),
+                First::Seed
+            ))
+        );
+    }
+
+    #[test]
+    fn what_failed_before_is_tried_again_beyond_the_limits() {
+        let mut files = files(50);
+        files.push(entry("large", Kind::File, 5000));
+        let failed = ["f1", "f2", "f3", "large"].map(|path| path_key(path.as_bytes()));
+        let past = Past {
+            failed: failed.into(),
+            ..Past::default()
+        };
+        for first in [First::Unproven, First::Seed] {
+            let chosen = sample(
+                files.iter(),
+                1,
+                Limits {
+                    files: 1,
+                    bytes: 10,
+                },
+                &past,
+                first,
+            );
+            assert_eq!(names(&chosen)[..3], ["f1", "f2", "f3"]);
+            assert_eq!(chosen.files.len(), 4);
+            assert_eq!(chosen.not_retried[0].path[..], *b"large");
         }
     }
 }
