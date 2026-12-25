@@ -20,7 +20,8 @@ pub(crate) fn coverage(
     now: Timestamp,
 ) -> Coverage {
     let good: HashSet<Key> = learned.good.iter().map(|(path, _)| *path).collect();
-    let bad: HashSet<Key> = learned.failed.iter().copied().collect();
+    let not_retried = chosen.not_retried.iter().map(|entry| path_key(&entry.path));
+    let bad: HashSet<Key> = learned.failed.iter().copied().chain(not_retried).collect();
     let too_large: HashSet<&[u8]> = chosen.too_large.iter().map(|entry| &*entry.path).collect();
     let mut current = HashSet::new();
     let mut oldest: Option<i64> = None;
@@ -42,7 +43,8 @@ pub(crate) fn coverage(
                     new.add(entry);
                 }
             }
-            None if too_large.contains(&*entry.path) => {}
+            // What fails is a problem of its own, and not a sign of too small runs.
+            None if too_large.contains(&*entry.path) || bad.contains(&path) => {}
             None => left.add(entry),
         }
     }

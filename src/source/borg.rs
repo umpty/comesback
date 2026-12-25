@@ -216,7 +216,7 @@ impl Source for Borg {
         }
         let mut notes = Vec::new();
         if found.encryption.mode.starts_with("keyfile") {
-            notes.push(Remark::new("key_file", "the key is a file on this machine and not in the repository. Without a copy elsewhere no other machine can restore").lasting());
+            notes.push(Remark::new("key_file", "the key is a file on this machine and not in the repository. Without a copy elsewhere no other machine can restore").told());
         }
         Ok(Inventory {
             series,

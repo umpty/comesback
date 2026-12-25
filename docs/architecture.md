@@ -39,10 +39,11 @@ The record is one SQLite file, `record.db`, in the state directory, readable by 
 
 - which version of every path came back last, and when. A version is a size and a date. Path and version are stored as hashes;
 - which paths failed in the last try, stored as a hash. They are tried in every run until they come back;
-- which live paths were missing in which snapshot, stored as hashes. One that is missing in a second snapshot is a problem;
+- which live paths were missing in which snapshot, stored as hashes. One that is missing in a second snapshot is a problem, when the file was made before that;
+- the version that the backup had of a file that was another one among the live files, and the date of the live one. A later snapshot has to have that date or a newer one. This is checked in the list, whether the file is in the sample or not;
 - how many files and bytes the last good snapshot had, and the path and the number of files of each directory with 20 or more;
 - how much the last run left unproven, to tell whether runs keep up with changes;
-- which lasting gaps the user was told about, and when;
+- which gaps the user was told about, and when. A gap is a kind and a name without its digits, stored as a hash;
 - the last 1000 reports, with five items of each remark.
 
 The order of a sample: files that failed before, beyond all limits. Then in turns a path that was never restored and a changed one, the longest wait first. A coin decides which of the two begins, and the largest file that was never restored leads its queue, so that a file nearly as large as the sample finds room. Then unchanged files that came back before, the oldest first.
@@ -52,6 +53,21 @@ The order of a sample: files that failed before, beyond all limits. Then in turn
 **A check.** Ask the backup program for its snapshots and put them into series. For the newest of each series: read the list of files, refuse unsafe paths, compare the size with the last good one, choose, check the free space, restore, compare each file with the list and the live file, load databases and run commands, search the live files for what is missing, write the record, report, remove.
 
 **A stop.** A signal, the time limit or a full disk gives the one reason. All programs of the run are killed as process groups, every step returns that reason, the guard removes the directory, and the exit code says why. When the program itself is killed, the pipe to the guard closes, and it does the same. The script in a container reads the dump from its input and ends when that ends, so the container goes away too.
+
+## What a pass can hide
+
+A rule that raises no false alarm on a machine in use leaves something undecided. This is what each one could hide, and how it shows. "Told" means that `--quiet` prints it too, when it is new and then once a week.
+
+| Rule | Could hide | Shows as |
+|---|---|---|
+| A path that is missing in a second snapshot is a problem only when the file was made before that snapshot | A file that is always replaced by a new one and never backed up. A file system that does not store when a file was made | `come_and_go`, told |
+| A path that is missing for the first time and was changed since the snapshot may be new there | A file that is never backed up and always changes, for one night | `moved`, and a problem with the next snapshot |
+| A directory that is empty in the snapshot, and has no live file that is older, is no problem | A disk that was not mounted at the backup and is not now | `empty_too`, told every week until there are files or `--accept-smaller` |
+| A path below a directory that changed since the snapshot may have had another name | An excluded directory, for one night | `below_changed`, told, and a problem with the next snapshot |
+| A file that differs, below such a directory, may have been another one | A file that the backup did not update, for one night | `unsettled`, told, and a problem with the next snapshot |
+| A file that changed since the snapshot is not compared | A file that the backup never updates, for one night | The number of changed files, and a problem with the next snapshot |
+| The shared memory of SQLite, `*-shm` next to its database, is not compared | Damage in a file that SQLite makes anew | The number of files that were not compared |
+| The clock of another machine may be ahead by five minutes | What was changed in the five minutes before the backup | As changed since, so the next snapshot decides |
 
 ## Threats
 

@@ -203,7 +203,7 @@ impl Listing {
         if !items.is_empty() {
             let message = "files that cannot be told apart, because their names are not UTF-8 and the same in the list";
             self.notes
-                .push(Remark::about("unclear_names", message, items).lasting());
+                .push(Remark::about("unclear_names", message, items).told());
         }
     }
 

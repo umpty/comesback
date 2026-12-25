@@ -32,8 +32,6 @@ CREATE TABLE series (
     bytes INTEGER,
     left_files INTEGER,
     left_bytes INTEGER,
-    told TEXT,
-    told_time INTEGER,
     UNIQUE (tool, repository, name)
 ) STRICT;
 CREATE TABLE restored (
@@ -53,6 +51,20 @@ CREATE TABLE missing (
     path BLOB NOT NULL,
     snapshot BLOB NOT NULL,
     PRIMARY KEY (series, path)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE changed (
+    series INTEGER NOT NULL REFERENCES series,
+    path BLOB NOT NULL,
+    version BLOB NOT NULL,
+    modified INTEGER NOT NULL,
+    touched INTEGER NOT NULL,
+    PRIMARY KEY (series, path)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE told (
+    series INTEGER NOT NULL REFERENCES series,
+    gap BLOB NOT NULL,
+    time INTEGER NOT NULL,
+    PRIMARY KEY (series, gap)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE directory (
     series INTEGER NOT NULL REFERENCES series,
@@ -106,10 +118,23 @@ pub(crate) struct Past {
     pub(crate) size: Option<Size>,
     /// Files and bytes that the last run left unproven.
     pub(crate) left: Option<(u64, u64)>,
-    /// Kinds of lasting gaps that the user was told about, and when.
-    pub(crate) told: Option<(String, i64)>,
+    /// Files that were other ones than in the snapshot.
+    pub(crate) changed: HashMap<Key, Change>,
+    /// Gaps that the user was told about, and when.
+    pub(crate) told: HashMap<Key, i64>,
     /// Another number for every run.
     pub(crate) turn: u64,
+}
+
+/// A live file that was another one than in the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Change {
+    /// The version in that snapshot.
+    pub(crate) version: Key,
+    /// The date of the live file, in nanoseconds since 1970.
+    pub(crate) modified: i64,
+    /// When it was surely there with this date.
+    pub(crate) touched: i64,
 }
 
 /// One version of a file that came back.
@@ -143,7 +168,12 @@ pub(crate) struct Learned {
     /// Set when the snapshot is the measure for the next ones.
     pub(crate) size: Option<Size>,
     pub(crate) left: Option<(u64, u64)>,
-    pub(crate) told: Option<(String, i64)>,
+    /// Set when the live files were looked at.
+    pub(crate) changed: Option<HashMap<Key, Change>>,
+    /// Gaps that are told now.
+    pub(crate) told: Vec<Key>,
+    /// Those that were told before this time may be forgotten.
+    pub(crate) told_since: i64,
 }
 
 /// The file with all of it.
@@ -243,19 +273,18 @@ impl Record {
         self.with(|connection| {
             let found = connection
                 .query_row(
-                    "SELECT id, files, bytes, left_files, left_bytes, told, told_time FROM series WHERE tool = ? AND repository = ? AND name = ?",
+                    "SELECT id, files, bytes, left_files, left_bytes FROM series WHERE tool = ? AND repository = ? AND name = ?",
                     [tool, repository, series],
-                    |row| Ok((row.get::<_, i64>(0)?, pair(row, 1)?, pair(row, 3)?, row.get::<_, Option<String>>(5)?, row.get::<_, Option<i64>>(6)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, pair(row, 1)?, pair(row, 3)?)),
                 )
                 .optional()?;
-            let Some((id, size, left, told, told_time)) = found else {
+            let Some((id, size, left)) = found else {
                 return Ok(Past::default());
             };
             let last: Option<i64> = connection.query_row("SELECT max(id) FROM run WHERE series = ?", [id], |row| row.get(0))?;
             let mut past = Past {
                 turn: last.unwrap_or(0).cast_unsigned(),
                 left,
-                told: told.zip(told_time),
                 ..Past::default()
             };
             let mut rows = connection.prepare("SELECT path, version, time FROM restored WHERE series = ?")?;
@@ -271,6 +300,16 @@ impl Record {
             for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
                 let (path, snapshot) = row?;
                 past.missing.insert(path, snapshot);
+            }
+            let mut rows = connection.prepare("SELECT path, version, modified, touched FROM changed WHERE series = ?")?;
+            for row in rows.query_map([id], |row| Ok((row.get(0)?, Change { version: row.get(1)?, modified: row.get(2)?, touched: row.get(3)? })))? {
+                let (path, change) = row?;
+                past.changed.insert(path, change);
+            }
+            let mut rows = connection.prepare("SELECT gap, time FROM told WHERE series = ?")?;
+            for row in rows.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))? {
+                let (gap, time) = row?;
+                past.told.insert(gap, time);
             }
             if let Some((files, bytes)) = size {
                 let mut size = Size { files, bytes, ..Size::default() };
@@ -380,11 +419,29 @@ fn learn(change: &Transaction, series: i64, time: i64, learned: &Learned) -> rus
             params![files.cast_signed(), bytes.cast_signed(), series],
         )?;
     }
-    if let Some((kinds, time)) = &learned.told {
-        change.execute(
-            "UPDATE series SET told = ?, told_time = ? WHERE id = ?",
-            params![kinds, time, series],
+    if let Some(changes) = &learned.changed {
+        change.execute("DELETE FROM changed WHERE series = ?", [series])?;
+        let mut statement = change.prepare(
+            "INSERT INTO changed (series, path, version, modified, touched) VALUES (?, ?, ?, ?, ?)",
         )?;
+        for (path, found) in changes {
+            statement.execute(params![
+                series,
+                path,
+                found.version,
+                found.modified,
+                found.touched
+            ])?;
+        }
+    }
+    change.execute(
+        "DELETE FROM told WHERE series = ? AND time < ?",
+        params![series, learned.told_since],
+    )?;
+    let mut statement =
+        change.prepare("INSERT OR REPLACE INTO told (series, gap, time) VALUES (?, ?, ?)")?;
+    for gap in &learned.told {
+        statement.execute(params![series, gap, time])?;
     }
     if let Some(size) = &learned.size {
         change.execute(
@@ -448,13 +505,19 @@ mod tests {
             directories: HashMap::from([(Box::from(&b"home/ann"[..]), 20)]),
         };
         let mut record = Record::open(place.path()).unwrap();
+        let change = Change {
+            version: two,
+            modified: 3,
+            touched: 4,
+        };
         let learned = Learned {
             good: vec![(one, two), (two, two)],
             failed: vec![one, two],
             missing: Some(vec![(one, two)]),
             size: Some(size.clone()),
             left: Some((7, 70)),
-            told: Some(("too_large".into(), 100)),
+            changed: Some(HashMap::from([(one, change)])),
+            told: vec![two],
             ..Learned::default()
         };
         record.save(100, &report("a"), &learned).unwrap();
@@ -476,7 +539,8 @@ mod tests {
         assert_eq!(past.restored, HashMap::from([(one, version)]));
         assert_eq!(past.missing, HashMap::from([(one, two)]));
         assert_eq!(past.left, Some((7, 70)));
-        assert_eq!(past.told, Some(("too_large".into(), 100)));
+        assert_eq!(past.changed, HashMap::from([(one, change)]));
+        assert_eq!(past.told, HashMap::from([(two, 100)]));
         assert_eq!(past.failed, HashSet::from([two]));
         assert_eq!(past.size, Some(size));
         assert!(

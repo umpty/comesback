@@ -2,7 +2,7 @@
 //! says what is right, what is wrong and what stays unproven.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,12 +14,13 @@ use crate::compare::{Live, compare};
 use crate::coverage::{coverage, never_restored};
 use crate::demand::{Demands, Selected};
 use crate::guard::Guard;
-use crate::live::{Search, roots};
+use crate::live::{Search, above, roots};
+use crate::outdated::outdated;
 use crate::pattern::Pattern;
 use crate::record::{Key, Learned, Past, Record, file_key, path_key};
 use crate::remark::{Item, Remark};
 use crate::report::{FullRestore, Outcome, Report, RestoredReport, SnapshotReport};
-use crate::size::{Size, shrunk};
+use crate::size::{Now, Size, held, shrunk};
 use crate::snapshot::{Entry, Kind, Listing, Series, Snapshot, nanoseconds};
 use crate::source::{Choice, Restored, Source, Tools};
 use crate::text;
@@ -133,7 +134,8 @@ impl Check<'_> {
             }
             report.not_proven.extend(found.notes.iter().cloned());
             let mut learned = Learned::default();
-            let result = self.one(series, &mut report, &mut learned);
+            let mut past = Past::default();
+            let result = self.one(series, &mut report, &mut learned, &mut past);
             let cleared = if self.options.dry_run {
                 Ok(())
             } else {
@@ -151,7 +153,7 @@ impl Check<'_> {
                 (None, true) if self.options.dry_run => Outcome::Planned,
                 (None, true) => Outcome::Passed,
             };
-            self.tell_gaps(&mut report, &mut learned);
+            self.tell_gaps(&mut report, &mut learned, &past.told);
             self.remember(&mut report, &learned);
             answer(report);
             if self.children.go_on().is_err() {
@@ -275,24 +277,25 @@ impl Check<'_> {
         }
     }
 
-    /// Decides whether gaps that no later run closes are told although all is
-    /// right: when there is a new kind of them, and then once a week.
-    fn tell_gaps(&self, report: &mut Report, learned: &mut Learned) {
-        let now = self.now.as_second();
-        let lasting = report.not_proven.iter().filter(|remark| remark.is_lasting);
-        let kinds: BTreeSet<&str> = lasting.map(|remark| remark.kind).collect();
-        let is_known = |(told, time): &(String, i64)| {
-            let told: Vec<&str> = told.split(' ').collect();
-            now - time < TELL_AGAIN && kinds.iter().all(|kind| told.contains(kind))
-        };
-        if !kinds.is_empty() && !learned.told.as_ref().is_some_and(is_known) {
+    /// Decides whether gaps are told although all is right: when there is a new
+    /// one, and then once a week.
+    fn tell_gaps(&self, report: &mut Report, learned: &mut Learned, told: &HashMap<Key, i64>) {
+        learned.told_since = self.now.as_second() - TELL_AGAIN;
+        let gaps: HashSet<Key> = report.not_proven.iter().flat_map(gaps).collect();
+        let is_known = |gap| told.get(gap).is_some_and(|time| *time > learned.told_since);
+        if !gaps.iter().all(is_known) {
             report.tells_gaps = true;
-            let kinds: Vec<&str> = kinds.into_iter().collect();
-            learned.told = Some((kinds.join(" "), now));
+            learned.told = gaps.into_iter().collect();
         }
     }
 
-    fn one(&self, series: &Series, report: &mut Report, learned: &mut Learned) -> Result<(), Stop> {
+    fn one(
+        &self,
+        series: &Series,
+        report: &mut Report,
+        learned: &mut Learned,
+        past: &mut Past,
+    ) -> Result<(), Stop> {
         let Some(snapshot) = series.snapshots.first() else {
             return Ok(());
         };
@@ -301,11 +304,14 @@ impl Check<'_> {
         let mut listing = self.source.list(snapshot, &self.tools())?;
         let listed = started.elapsed();
         self.describe(snapshot, &mut listing, report);
-        let past = self.past(&series.name)?;
-        learned.told.clone_from(&past.told);
-        let live = self.live(snapshot, report);
+        *past = self.past(&series.name)?;
+        let past = &*past;
+        let live = self.live(snapshot, &listing, report);
+        if let Some(live) = live.as_ref().filter(|_| listing.complete) {
+            self.outdated(&listing, live, past, report, learned);
+        }
         if listing.complete && listing.files().next().is_some() {
-            learned.size = self.size(series, &listing, &past, live.as_ref(), report)?;
+            learned.size = self.size(series, &listing, past, live.as_ref(), report)?;
         }
 
         let selected = self.options.demands.select(&listing, nanoseconds(self.now));
@@ -318,10 +324,10 @@ impl Check<'_> {
             Amount::Sample {
                 limits,
                 seed: Some(seed),
-            } => sample(listing.files(), seed, limits, &past, First::Seed),
+            } => sample(listing.files(), seed, limits, past, First::Seed),
             // The turn makes a dry run plan what the next run restores.
             Amount::Sample { limits, seed: None } => {
-                sample(listing.files(), past.turn, limits, &past, First::Unproven)
+                sample(listing.files(), past.turn, limits, past, First::Unproven)
             }
         };
         chosen.add(selected.files.iter().copied());
@@ -349,20 +355,20 @@ impl Check<'_> {
         let restored = self.restore(snapshot, &listing, &chosen)?;
         self.compare(&chosen, &restored, live.as_ref(), report, learned)?;
         self.demand(&selected, &chosen, learned, report)?;
-        let coverage = coverage(&listing, &chosen, &past, learned, self.now);
-        let mut never = never_restored(&listing, &chosen, &past);
+        let coverage = coverage(&listing, &chosen, past, learned, self.now);
+        let mut never = never_restored(&listing, &chosen, past);
         if coverage.falls_behind {
             let message = "files change faster than runs like this one restore them. More of them come back with --max-files and --max-size";
             report
                 .not_proven
-                .push(Remark::new("falls_behind", message).lasting());
-            never = never.map(Remark::lasting);
+                .push(Remark::new("falls_behind", message).told());
+            never = never.map(Remark::told);
         }
         report.not_proven.extend(never);
         report.coverage = Some(coverage);
         if let Some(live) = &live {
             (self.phase)("looking for live files that are not in the snapshot");
-            self.missing(live, snapshot, &listing, &past, report, learned)?;
+            self.missing(live, snapshot, &listing, past, report, learned)?;
         }
         if let Some(done) = report
             .restored
@@ -377,6 +383,35 @@ impl Check<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Finds files of which this snapshot still has the version that the live
+    /// file had left behind at an earlier check.
+    fn outdated(
+        &self,
+        listing: &Listing,
+        live: &Live,
+        past: &Past,
+        report: &mut Report,
+        learned: &mut Learned,
+    ) {
+        let is_expected = |path: &[u8]| self.is_expected_path(path);
+        let precision = self.source.precision();
+        let found = outdated(listing, live, &past.changed, precision, &is_expected);
+        learned.changed = Some(found.waiting);
+        if !found.items.is_empty() {
+            let message =
+                "files that are still old in the backup, though it began after they had changed";
+            let remark = Remark::about("outdated", message, found.items);
+            report
+                .problems
+                .push(remark.accepted_by("--expect-missing PATH"));
+        }
+    }
+
+    fn is_expected_path(&self, path: &[u8]) -> bool {
+        let patterns = &self.options.expect_missing;
+        patterns.iter().any(|pattern| pattern.covers(path))
     }
 
     fn describe(&self, snapshot: &Snapshot, listing: &mut Listing, report: &mut Report) {
@@ -436,7 +471,7 @@ impl Check<'_> {
         live: Option<&Live>,
         report: &mut Report,
     ) -> Result<Option<Size>, Stop> {
-        let size = Size::of(listing);
+        let mut size = Size::of(listing);
         let before = match (&past.size, series.snapshots.get(1)) {
             (Some(size), _) => Some(size.clone()),
             (None, Some(before)) => {
@@ -450,21 +485,25 @@ impl Check<'_> {
         let Some(before) = before else {
             return Ok(Some(size));
         };
-        let is_expected = |path: &[u8]| {
-            self.options
-                .expect_missing
-                .iter()
-                .any(|pattern| pattern.covers(path))
+        let look = |path: &[u8]| match live {
+            _ if self.is_expected_path(path) => Now::Removed,
+            Some(live) if live.is_removed(path) => Now::Removed,
+            Some(live) if live.was_empty(path) => Now::Empty,
+            _ => Now::Filled,
         };
-        let is_removed =
-            |path: &[u8]| is_expected(path) || live.is_some_and(|live| live.is_removed(path));
-        let shrunk = shrunk(listing, &size, &before, &is_removed);
+        let shrunk = shrunk(listing, &size, &before, &look);
         if !shrunk.removed.is_empty() {
-            report.not_proven.push(Remark::about(
-                "removed",
-                "directories that are gone from the snapshot, and from the live files or as --expect-missing says",
-                shrunk.removed,
-            ));
+            let message = "directories that are gone from the snapshot, and from the live files or as --expect-missing says";
+            let remark = Remark::about("removed", message, shrunk.removed);
+            report.not_proven.push(remark.told());
+        }
+        if !shrunk.empty.is_empty() {
+            let items = shrunk.empty.iter().map(|(path, files)| held(path, *files));
+            let message = "directories that held files and are empty in the snapshot, and no live file in them is older. A disk that is not mounted looks the same";
+            let remark = Remark::about("empty_too", message, items).told();
+            report
+                .not_proven
+                .push(remark.accepted_by("--accept-smaller"));
         }
         if self.options.accept_smaller {
             report.not_proven.extend(shrunk.problems);
@@ -472,6 +511,8 @@ impl Check<'_> {
         }
         let is_right = shrunk.problems.is_empty();
         report.problems.extend(shrunk.problems);
+        // A disk that is not mounted is told until its files are back.
+        size.directories.extend(shrunk.empty);
         Ok(is_right.then_some(size))
     }
 
@@ -550,10 +591,20 @@ impl Check<'_> {
                     .map(|entry| Item::new(&entry.path)),
             ));
         }
+        if let Some(changed) = &mut learned.changed {
+            for (path, change) in compared.changes {
+                changed.entry(path).or_insert(change);
+            }
+        }
+        if !compared.unsettled.is_empty() {
+            let message = "files that are not the live ones, though those are older than the backup, below a directory that changed since. They fail when the next snapshot has them again";
+            let remark = Remark::about("unsettled", message, compared.unsettled);
+            report.not_proven.push(remark.told());
+        }
         if !compared.unreadable.is_empty() {
             let message = "live files that could not be read to compare";
             let remark = Remark::about("live_unreadable", message, compared.unreadable);
-            report.not_proven.push(remark.lasting());
+            report.not_proven.push(remark.told());
         }
         let good = compared.good.len() as u64;
         if let Some(live) = live.filter(|_| good > 0 && compared.gone == good) {
@@ -563,7 +614,7 @@ impl Check<'_> {
             );
             report
                 .not_proven
-                .push(Remark::new("not_compared", message).lasting());
+                .push(Remark::new("not_compared", message).told());
         } else if live.is_some() && compared.equal == 0 && good > 0 {
             report.not_proven.push(Remark::new(
                 "not_compared",
@@ -642,7 +693,8 @@ impl Check<'_> {
                 roots.iter().map(Item::new),
             ));
         }
-        let this = path_key(snapshot.id.as_bytes());
+        // A mirror has the same name every night.
+        let this = path_key(format!("{} {}", snapshot.id, snapshot.time).as_bytes());
         let search = Search {
             live,
             roots: &roots,
@@ -698,7 +750,7 @@ impl Check<'_> {
 
     /// Where the live files are. Says in the report why there are none to
     /// compare with.
-    fn live(&self, snapshot: &Snapshot, report: &mut Report) -> Option<Live> {
+    fn live(&self, snapshot: &Snapshot, listing: &Listing, report: &mut Report) -> Option<Live> {
         let found = match (&self.options.live, &snapshot.host) {
             (LiveFiles::Ignored, _) => Err("--no-live was given".to_owned()),
             (LiveFiles::Below(root), _) => Ok(root.clone()),
@@ -712,14 +764,26 @@ impl Check<'_> {
             )),
             (LiveFiles::InPlace, None) => Err("--live names the directory they are in".to_owned()),
         };
-        let since = nanoseconds(snapshot.time);
-        let began = nanoseconds(snapshot.began).saturating_sub(CLOCK_STEP);
+        // The clock of another machine may be ahead.
+        let is_foreign = |host: &String| !same_host(host, &self.host);
+        let ahead = if snapshot.host.as_ref().is_some_and(is_foreign) {
+            CLOCK_DIFFERENCE * CLOCK_STEP
+        } else {
+            0
+        };
+        let since = nanoseconds(snapshot.time).saturating_sub(ahead);
+        let began = nanoseconds(snapshot.began).saturating_sub(ahead + CLOCK_STEP);
         found
-            .map(|root| Live { root, since, began })
+            .map(|root| Live {
+                root,
+                since,
+                began,
+                above: above(&roots(&snapshot.roots, listing).0),
+            })
             .map_err(|reason| {
                 let message = format!("nothing was compared with live files: {reason}");
                 let mut remark = Remark::new("not_compared", message);
-                remark.is_lasting = !matches!(self.options.live, LiveFiles::Ignored);
+                remark.is_told = !matches!(self.options.live, LiveFiles::Ignored);
                 report.not_proven.push(remark);
             })
             .ok()
@@ -729,6 +793,27 @@ impl Check<'_> {
 fn same_host(one: &str, other: &str) -> bool {
     let first = |name: &str| name.split('.').next().unwrap_or_default().to_lowercase();
     !one.is_empty() && first(one) == first(other)
+}
+
+/// What a remark is about, to know it again. Digits do not count, so that the
+/// dump of today is not another one than that of yesterday.
+fn gaps(remark: &Remark) -> Vec<Key> {
+    /// Another part of the same gap shows in every sample.
+    const BY_KIND: [&str; 3] = ["falls_behind", "live_unreadable", "never_restored"];
+    if !remark.is_told {
+        return Vec::new();
+    }
+    if remark.items.is_empty() || BY_KIND.contains(&remark.kind) {
+        return vec![path_key(remark.kind.as_bytes())];
+    }
+    let plain = |item: &Item| {
+        let name: String = item
+            .name
+            .split(|character: char| character.is_ascii_digit())
+            .collect();
+        path_key(format!("{} {name}", remark.kind).as_bytes())
+    };
+    remark.items.iter().map(plain).collect()
 }
 
 /// Paths that were backed up and hold no file: a disk that was not mounted, for
@@ -786,7 +871,7 @@ fn unproven(listing: &Listing, chosen: &Chosen) -> Vec<Remark> {
                 .iter()
                 .map(|entry| Item::new(&entry.path).with(text::size(entry.size))),
         );
-        unproven.push(remark.lasting());
+        unproven.push(remark.told());
     }
     let (links, special) = (listing.count(Kind::Link), listing.count(Kind::Special));
     if links + special > 0 {

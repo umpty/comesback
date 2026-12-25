@@ -15,8 +15,9 @@ use crate::remark::{Item, Remark};
 use crate::snapshot::{Kind, Listing, parents};
 use crate::text;
 
-/// What stays unproven until somebody acts.
-const LASTING: [&str; 2] = ["absent", "live_unreadable"];
+/// What --quiet tells too.
+const TOLD: [&str; 4] = ["absent", "below_changed", "come_and_go", "live_unreadable"];
+const ACCEPTED: [&str; 2] = ["below_changed", "come_and_go"];
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
@@ -46,12 +47,60 @@ pub(crate) struct Search<'a> {
 /// Files below one path that is not in the snapshot.
 #[derive(Debug, Default)]
 struct Group {
-    /// Files that were surely there when the snapshot was made.
     old: u64,
-    /// Files that were there, or were moved or changed since.
+    below: u64,
     unclear: u64,
+    unknown: u64,
     new: u64,
     bytes: u64,
+}
+
+/// What the dates of a file say about the moment of the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Age {
+    /// It was there, at this path.
+    Old,
+    /// It was there, below a directory that changed since. It may have had
+    /// another path.
+    Below,
+    /// It was there, and was moved or changed since.
+    Unclear,
+    /// It changed since, and nobody knows when it was made.
+    Unknown,
+    /// It was made since.
+    New,
+}
+
+impl Age {
+    fn of(born: Option<i64>, touched: i64, since: i64, is_below_changed: bool) -> Self {
+        match born {
+            Some(born) if born >= since => Self::New,
+            _ if touched < since && is_below_changed => Self::Below,
+            _ if touched < since => Self::Old,
+            Some(_) => Self::Unclear,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// A directory on the way, and what it says about the files in it.
+#[derive(Debug, Clone, Copy)]
+struct Above {
+    device: u64,
+    /// It or one above it was changed since the snapshot, or got its name.
+    is_changed: bool,
+    /// It was made since the snapshot.
+    is_new: bool,
+}
+
+impl Above {
+    fn enter(self, path: &Path, metadata: &Metadata, since: i64) -> Self {
+        Self {
+            device: metadata.dev(),
+            is_changed: self.is_changed || changed(metadata) >= since,
+            is_new: self.is_new || born_after(path, since),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +108,10 @@ struct Totals {
     old: Vec<Item>,
     /// Missing in a second snapshot.
     again: Vec<Item>,
+    /// Older than the snapshot, but below a directory that changed since.
+    below: Vec<Item>,
+    /// Missing in a second snapshot, and made or perhaps made since.
+    come_and_go: Vec<Item>,
     unclear: Vec<Item>,
     paths: Vec<Key>,
     new: u64,
@@ -93,7 +146,13 @@ impl Search<'_> {
                 }
             };
             if metadata.is_dir() && seen.insert((metadata.dev(), metadata.ino())) {
-                self.directory(&path, root, metadata.dev(), &filled, &mut totals, children)?;
+                let above = Above {
+                    device: metadata.dev(),
+                    is_changed: self.live.is_below_changed(root, self.live.since)
+                        || changed(&metadata) >= self.live.since,
+                    is_new: false,
+                };
+                self.directory(&path, root, above, &filled, &mut totals, children)?;
             }
         }
         Ok(totals.in_words())
@@ -103,13 +162,13 @@ impl Search<'_> {
         &self,
         root: &Path,
         listed: &[u8],
-        device: u64,
+        above: Above,
         filled: &HashSet<&[u8]>,
         totals: &mut Totals,
         children: &Children,
     ) -> Result<(), Stop> {
-        let mut pending = vec![(root.to_owned(), listed.to_vec(), device)];
-        while let Some((directory, listed, device)) = pending.pop() {
+        let mut pending = vec![(root.to_owned(), listed.to_vec(), above)];
+        while let Some((directory, listed, above)) = pending.pop() {
             children.go_on()?;
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
@@ -141,16 +200,19 @@ impl Search<'_> {
                     name.push(b'/');
                 }
                 name.extend_from_slice(entry.file_name().as_bytes());
-                if metadata.is_dir() && is_out_of_question(&path, &metadata, device, totals) {
+                if metadata.is_dir() && is_out_of_question(&path, &metadata, above.device, totals) {
                     continue;
                 }
                 let known = self.is_listed(&name);
                 // A directory that is empty in the snapshot stands for all that is
                 // missing in it: a disk that was not mounted, for example.
                 if known && metadata.is_dir() && filled.contains(&*name) {
-                    pending.push((path, name, metadata.dev()));
+                    let mut inside = above.enter(&path, &metadata, self.live.since);
+                    // What is in the snapshot was not made since.
+                    inside.is_new = false;
+                    pending.push((path, name, inside));
                 } else if !known || metadata.is_dir() {
-                    self.missing(&path, &name, &metadata, totals, children)?;
+                    self.missing(&path, &name, &metadata, above, totals, children)?;
                 }
             }
         }
@@ -174,22 +236,24 @@ impl Search<'_> {
         path: &Path,
         name: &[u8],
         metadata: &Metadata,
+        above: Above,
         totals: &mut Totals,
         children: &Children,
     ) -> Result<(), Stop> {
         let mut group = Group::default();
         let mut expected = 0;
-        let is_new = !self.is_listed(name) && born_after(path, self.live.since);
         let covered = |name: &[u8]| self.expected.iter().any(|pattern| pattern.covers(name));
         if metadata.is_file() {
             if covered(name) {
                 totals.expected += 1;
                 return Ok(());
             }
-            group.add(metadata, self.live.since, is_new);
+            group.add(path, metadata, self.live.since, above);
         } else {
-            let mut pending = vec![(path.to_owned(), name.to_vec(), is_new, metadata.dev())];
-            while let Some((directory, name, is_new, device)) = pending.pop() {
+            let mut above = above.enter(path, metadata, self.live.since);
+            above.is_new &= !self.is_listed(name);
+            let mut pending = vec![(path.to_owned(), name.to_vec(), above)];
+            while let Some((directory, name, above)) = pending.pop() {
                 children.go_on()?;
                 if !covered(&name) && is_cache(&directory) {
                     totals.caches.push(of(&directory));
@@ -214,16 +278,16 @@ impl Search<'_> {
                     let mut name = name.clone();
                     name.push(b'/');
                     name.extend_from_slice(entry.file_name().as_bytes());
-                    let is_new = is_new || born_after(&entry.path(), self.live.since);
                     if metadata.is_dir() {
-                        if !is_out_of_question(&entry.path(), &metadata, device, totals) {
-                            pending.push((entry.path(), name, is_new, metadata.dev()));
+                        if !is_out_of_question(&entry.path(), &metadata, above.device, totals) {
+                            let inside = above.enter(&entry.path(), &metadata, self.live.since);
+                            pending.push((entry.path(), name, inside));
                         }
                     } else if metadata.is_file() {
                         if covered(&name) {
                             expected += 1;
                         } else {
-                            group.add(&metadata, self.live.since, is_new);
+                            group.add(&entry.path(), &metadata, self.live.since, above);
                         }
                     }
                 }
@@ -245,21 +309,27 @@ fn is_out_of_question(path: &Path, metadata: &Metadata, device: u64, totals: &mu
 }
 
 impl Group {
-    fn add(&mut self, metadata: &Metadata, since: i64, is_new: bool) {
+    fn add(&mut self, path: &Path, metadata: &Metadata, since: i64, above: Above) {
         self.bytes += metadata.len();
-        if is_new {
-            self.new += 1;
-        } else if modified(metadata) < since && changed(metadata) < since {
-            self.old += 1;
+        let touched = modified(metadata).max(changed(metadata));
+        let age = if above.is_new {
+            Age::New
         } else {
-            self.unclear += 1;
-        }
+            Age::of(born(path), touched, since, above.is_changed)
+        };
+        *match age {
+            Age::Old => &mut self.old,
+            Age::Below => &mut self.below,
+            Age::Unclear => &mut self.unclear,
+            Age::Unknown => &mut self.unknown,
+            Age::New => &mut self.new,
+        } += 1;
     }
 }
 
 impl Totals {
     fn add(&mut self, path: &Path, name: &[u8], group: &Group, was_missing: &dyn Fn(&Key) -> bool) {
-        let count = group.old + group.unclear + group.new;
+        let count = group.old + group.below + group.unclear + group.unknown + group.new;
         if count == 0 {
             return;
         }
@@ -272,19 +342,27 @@ impl Totals {
         let key = path_key(name);
         let is_again = was_missing(&key);
         self.paths.push(key);
-        if is_again {
-            self.again.push(item);
-        } else if group.unclear > 0 {
-            self.unclear.push(item);
-        } else {
-            self.new += group.new;
-        }
+        // Only what was there before the newest snapshot was surely missed. The
+        // files of a service that stops for its backup were not.
+        let list = match (is_again, group.below + group.unclear > 0) {
+            (true, true) => &mut self.again,
+            (true, false) => &mut self.come_and_go,
+            (false, _) if group.below > 0 => &mut self.below,
+            (false, _) if group.unclear + group.unknown > 0 => &mut self.unclear,
+            (false, _) => {
+                self.new += group.new;
+                return;
+            }
+        };
+        list.push(item);
     }
 
     fn in_words(mut self) -> Missing {
         for list in [
             &mut self.old,
             &mut self.again,
+            &mut self.below,
+            &mut self.come_and_go,
             &mut self.unclear,
             &mut self.caches,
             &mut self.unreadable,
@@ -311,10 +389,23 @@ impl Totals {
         let mut note = |kind, message: &str, lines: Vec<Item>| {
             if !lines.is_empty() {
                 let mut remark = Remark::about(kind, message, lines);
-                remark.is_lasting = LASTING.contains(&kind);
+                remark.is_told = TOLD.contains(&kind);
+                if ACCEPTED.contains(&kind) {
+                    remark = remark.accepted_by("--expect-missing PATH");
+                }
                 missing.notes.push(remark);
             }
         };
+        note(
+            "below_changed",
+            "live paths that are not in the snapshot, though they are older, below a directory that changed since. They fail when the next snapshot has not got them either",
+            self.below,
+        );
+        note(
+            "come_and_go",
+            "live paths that are missing in a second snapshot and were made after it. Files that a program makes when it starts look like this, and so does a file that is always replaced and never backed up",
+            self.come_and_go,
+        );
         note(
             "moved",
             "live paths that are not in the snapshot, and were moved or changed since",
@@ -457,6 +548,19 @@ fn is_volatile(path: &Path) -> bool {
     })
 }
 
+/// The directories above all of these paths.
+pub(crate) fn above(roots: &[Vec<u8>]) -> HashSet<Vec<u8>> {
+    let above = |root: &Vec<u8>| -> Vec<Vec<u8>> {
+        let top = (!root.is_empty()).then(Vec::new);
+        parents(root).map(<[u8]>::to_vec).chain(top).collect()
+    };
+    let all: HashSet<Vec<u8>> = roots.iter().flat_map(above).collect();
+    let is_backed_up = |path: &Vec<u8>| {
+        roots.contains(path) || parents(path).any(|parent| roots.iter().any(|root| root == parent))
+    };
+    all.into_iter().filter(|path| !is_backed_up(path)).collect()
+}
+
 /// The paths to search: what the tool says was backed up, or the topmost
 /// directories of the list. Those are returned as a guess, because nobody can
 /// tell what else should be next to them.
@@ -476,4 +580,73 @@ pub(crate) fn roots(told: &[Vec<u8>], listing: &Listing) -> (Vec<Vec<u8>>, bool)
         listing.topmost().into_iter().filter(is_directory).collect(),
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_tell_what_was_there() {
+        let of = |born, touched, is_below_changed| Age::of(born, touched, 100, is_below_changed);
+        assert_eq!(of(Some(50), 60, false), Age::Old);
+        assert_eq!(of(None, 60, false), Age::Old);
+        assert_eq!(of(Some(50), 60, true), Age::Below);
+        assert_eq!(of(Some(50), 150, false), Age::Unclear);
+        assert_eq!(of(Some(50), 150, true), Age::Unclear);
+        assert_eq!(of(None, 150, false), Age::Unknown);
+        assert_eq!(of(Some(150), 60, false), Age::New, "copied with its date");
+    }
+
+    #[test]
+    fn a_file_of_unknown_birth_is_named_and_no_problem() {
+        let add = |group: Group| {
+            let mut totals = Totals::default();
+            totals.add(Path::new("/a"), b"a", &group, &|_| true);
+            (totals.again.len(), totals.come_and_go.len())
+        };
+        let unknown = Group {
+            unknown: 1,
+            ..Group::default()
+        };
+        assert_eq!(add(unknown), (0, 1));
+        assert_eq!(
+            add(Group {
+                new: 1,
+                ..Group::default()
+            }),
+            (0, 1)
+        );
+        assert_eq!(
+            add(Group {
+                new: 1,
+                unclear: 1,
+                ..Group::default()
+            }),
+            (1, 0)
+        );
+        assert_eq!(
+            add(Group {
+                below: 1,
+                ..Group::default()
+            }),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn finds_what_is_above_the_backup() {
+        let sorted = |roots: &[&str]| {
+            let roots: Vec<Vec<u8>> = roots.iter().map(|root| root.as_bytes().to_vec()).collect();
+            let mut found: Vec<_> = above(&roots).into_iter().collect();
+            found.sort();
+            found
+                .iter()
+                .map(|path| text::escape(path))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sorted(&["srv/www/a", "etc"]), ["", "srv", "srv/www"]);
+        assert_eq!(sorted(&["srv", "srv/www/a"]), [""]);
+        assert_eq!(sorted(&[""]), [] as [&str; 0]);
+    }
 }

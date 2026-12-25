@@ -59,7 +59,7 @@ The repository and the password come from where the backup program takes them, s
 
 ### Every night
 
-cron sends what a job prints. With `--quiet` that is every failure, and what no later run can prove either: a file larger than `--max-size` or a dump without an end, for example. Such a gap is told when it is new, and then once a week, with exit code 0.
+cron sends what a job prints. With `--quiet` that is every failure, and every gap that you have to know of: a file larger than `--max-size`, a dump without an end, or a directory that is empty in the backup and on the disk, which an unmounted disk looks like. A gap is told when it is new, and then once a week, with exit code 0.
 
 ```
 30 5 * * * RESTIC_PASSWORD_FILE=/etc/restic.password comesback check restic /srv/backup --quiet
@@ -96,8 +96,9 @@ comesback check restic --also /srv/www --run 'test -s srv/www/index.html'
 - A file does not come back, or comes back damaged.
 - A file differs from the live one, though that has the same size and date, or did not change since before the backup.
 - Kopia could not read a file when it made the snapshot, also when a policy ignores that. `--expect-missing` accepts it.
-- A live file or directory is older than the snapshot and not in it, or missing in two snapshots though it changes all the time. `--expect-missing` accepts what you left out on purpose.
-- The snapshot, or a path in it, holds nothing. Or it lost half of its files or data, or all files of a directory with 20 or more, since the last good run. `--accept-smaller` accepts that once. A directory that was removed from the live files too is named and no failure.
+- A live file or directory is older than the snapshot and not in it. When it was changed or renamed since, or is in a directory that was, the next snapshot decides. `--expect-missing` accepts what you left out on purpose.
+- The backup still has the old version of a file that had changed before it began: a mirror that leaves a database out, for example. `--expect-missing` accepts that too.
+- The snapshot, or a path in it, holds nothing. Or it lost half of its files or data, or all files of a directory with 20 or more, since the last good run. `--accept-smaller` accepts that once. A directory that was removed from the live files too, or has no live file that is older than the backup, is named and no failure.
 - A series of snapshots that earlier runs checked is no longer in the repository. `--skip` accepts it.
 - Something you count on is not so. A file dated in the future has no age, so it fails `max-age`.
 
