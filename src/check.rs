@@ -2,6 +2,7 @@
 //! says what is right, what is wrong and what stays unproven.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,14 +12,15 @@ use crate::children::{Children, Stop};
 use crate::choose::{Chosen, First, Limits, sample};
 use crate::compare::{Live, compare};
 use crate::coverage::coverage;
+use crate::demand::{Demands, Selected};
 use crate::guard::Guard;
 use crate::live::{Search, roots};
 use crate::pattern::Pattern;
-use crate::record::{Learned, Past, Record, file_key, path_key};
+use crate::record::{Key, Learned, Past, Record, file_key, path_key};
 use crate::remark::Remark;
 use crate::report::{FullRestore, Outcome, Report, RestoredReport, SnapshotReport};
 use crate::size::{Size, shrunk};
-use crate::snapshot::{Kind, Listing, Series, Snapshot, nanoseconds};
+use crate::snapshot::{Entry, Kind, Listing, Series, Snapshot, nanoseconds};
 use crate::source::{Choice, Restored, Source, Tools};
 use crate::text;
 
@@ -40,8 +42,8 @@ pub(crate) enum Amount {
     Everything,
     Sample {
         limits: Limits,
-        seed: u64,
-        first: First,
+        /// The number that alone decides, when the user gave one.
+        seed: Option<u64>,
     },
 }
 
@@ -52,6 +54,7 @@ pub(crate) struct Options {
     pub(crate) accept_smaller: bool,
     pub(crate) max_age: Duration,
     pub(crate) live: LiveFiles,
+    pub(crate) demands: Demands,
     pub(crate) expect_missing: Vec<Pattern>,
     pub(crate) only: Vec<Pattern>,
     pub(crate) skip: Vec<Pattern>,
@@ -225,17 +228,23 @@ impl Check<'_> {
             learned.size = self.size(series, &listing, &past, report)?;
         }
 
-        let chosen = match self.options.amount {
+        let selected = self.options.demands.select(&listing, nanoseconds(self.now));
+        report.problems.extend(selected.problems.iter().cloned());
+        let mut chosen = match self.options.amount {
             Amount::Everything => Chosen {
                 files: listing.files().collect(),
                 ..Chosen::default()
             },
             Amount::Sample {
                 limits,
-                seed,
-                first,
-            } => sample(listing.files(), seed, limits, &past, first),
+                seed: Some(seed),
+            } => sample(listing.files(), seed, limits, &past, First::Seed),
+            // The turn makes a dry run plan what the next run restores.
+            Amount::Sample { limits, seed: None } => {
+                sample(listing.files(), past.turn, limits, &past, First::Unproven)
+            }
         };
+        chosen.add(selected.files.iter().copied());
         if self.options.dry_run {
             report.restored = Some(self.planned(&chosen));
             return Ok(());
@@ -260,12 +269,17 @@ impl Check<'_> {
         let restored = self.restore(snapshot, &listing, &chosen)?;
         let live = self.live(snapshot, report);
         self.compare(&chosen, &restored, live.as_ref(), report, learned)?;
+        self.demand(&selected, &chosen, learned, report)?;
         report.coverage = Some(coverage(&listing, &chosen, &past, learned, self.now));
         if let Some(live) = &live {
             (self.phase)("looking for live files that are not in the snapshot");
             self.missing(live, snapshot, &listing, report)?;
         }
-        if let (true, Some(done)) = (report.problems.is_empty(), &report.restored) {
+        if let Some(done) = report
+            .restored
+            .as_ref()
+            .filter(|_| learned.good.len() == chosen.files.len())
+        {
             let all = (listing.count(Kind::File), listing.bytes());
             report.full_restore =
                 full_restore(restored.took, listed, (done.files, done.bytes), all);
@@ -338,7 +352,7 @@ impl Check<'_> {
             bytes: chosen.bytes(),
             seed: match self.options.amount {
                 Amount::Everything => None,
-                Amount::Sample { seed, .. } => Some(seed),
+                Amount::Sample { seed, .. } => seed,
             },
             ..RestoredReport::default()
         }
@@ -448,6 +462,29 @@ impl Check<'_> {
             alone: compared.alone,
             ..self.planned(chosen)
         });
+        Ok(())
+    }
+
+    /// Checks what the user wants to be true of the restored files.
+    fn demand(
+        &self,
+        selected: &Selected,
+        chosen: &Chosen,
+        learned: &Learned,
+        report: &mut Report,
+    ) -> Result<(), Stop> {
+        let good: HashSet<Key> = learned.good_paths.iter().copied().collect();
+        let is_good = |entry: &Entry| good.contains(&path_key(&entry.path));
+        let demands = &self.options.demands;
+        if !demands.commands.is_empty() && chosen.files.iter().any(|entry| !is_good(entry)) {
+            let message = "the commands ran without files that did not come back";
+            report.not_proven.push(Remark::new("run_without", message));
+        }
+        let place = self.guard.restored();
+        let (met, problems) =
+            selected.verify(demands, &place, &is_good, self.children, self.phase)?;
+        report.met = met;
+        report.problems.extend(problems);
         Ok(())
     }
 

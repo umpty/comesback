@@ -571,6 +571,19 @@ mod tests {
     }
 
     #[test]
+    fn the_connection_is_for_reading_and_without_the_cache_of_the_user() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("repository.config");
+        let own = r#"{"storage":{"type":"filesystem","config":{"path":"/srv/kopia"}},"caching":{"cacheDirectory":"/c"}}"#;
+        fs::write(&file, own).unwrap();
+        let kopia = Kopia::new(Some(file.clone().into())).unwrap();
+        assert_eq!(kopia.settings["readonly"], json!(true));
+        assert_eq!(kopia.settings["caching"], json!({}));
+        assert!(kopia.is_repository(Path::new("/srv/kopia")));
+        assert_eq!(fs::read_to_string(&file).unwrap(), own);
+    }
+
+    #[test]
     fn the_time_to_start_is_taken_off() {
         let seconds = |all: &[u64]| {
             all.iter()

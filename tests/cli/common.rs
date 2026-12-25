@@ -110,6 +110,7 @@ impl Place {
         command
             .env("PATH", path.expect("a path"))
             .env("HOME", self.path("home"))
+            .env("DOCKER_CONFIG", docker_configuration())
             .env("TMPDIR", self.path("temporary"))
             .env("RESTIC_PASSWORD", "of the test")
             .env("BORG_PASSPHRASE", "of the test")
@@ -173,6 +174,12 @@ impl Place {
             .next()
             .is_none()
     }
+}
+
+/// Docker finds its server through the home of the user.
+fn docker_configuration() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
+    std::env::var_os("DOCKER_CONFIG").map_or_else(|| home.join(".docker"), PathBuf::from)
 }
 
 pub(crate) fn answer(output: Output) -> Answer {

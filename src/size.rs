@@ -45,13 +45,13 @@ pub(crate) fn shrunk(listing: &Listing, now: &Size, before: &Size) -> Vec<Remark
     let mut problems = Vec::new();
     if now.files < before.files.div_ceil(2) || now.bytes < before.bytes.div_ceil(2) {
         let message = format!(
-            "the snapshot has {}, {}, and was {}, {} before. --accept-smaller takes this as the new size",
+            "the snapshot has {}, {}, and was {}, {} before",
             text::count(now.files, "file", "files"),
             text::size(now.bytes),
             text::count(before.files, "file", "files"),
             text::size(before.bytes)
         );
-        problems.push(Remark::new("shrunk", message));
+        problems.push(Remark::new("shrunk", message).accepted_by("--accept-smaller"));
     }
     let filled: HashSet<&[u8]> = listing
         .files()
@@ -79,11 +79,12 @@ pub(crate) fn shrunk(listing: &Listing, now: &Size, before: &Size) -> Vec<Remark
         .collect();
     if !emptied.is_empty() {
         emptied.sort();
-        problems.push(Remark::about(
+        let remark = Remark::about(
             "emptied",
-            "directories that held files and are empty now. --accept-smaller takes this as it is",
+            "directories that held files and are empty now",
             emptied,
-        ));
+        );
+        problems.push(remark.accepted_by("--accept-smaller"));
     }
     problems
 }

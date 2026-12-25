@@ -174,7 +174,7 @@ impl Drop for Guard {
 }
 
 /// A number nobody can guess.
-pub(crate) fn random() -> io::Result<u64> {
+fn random() -> io::Result<u64> {
     use std::io::Read;
     let mut bytes = [0; 8];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

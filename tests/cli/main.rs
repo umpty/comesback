@@ -3,6 +3,7 @@
 mod archives;
 mod borg;
 mod common;
+mod demands;
 mod help;
 mod hostile;
 mod kopia;

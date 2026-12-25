@@ -1,5 +1,7 @@
 //! Which files are restored this time.
 
+use std::collections::HashSet;
+
 use crate::record::{Past, file_key, path_key};
 use crate::snapshot::Entry;
 
@@ -19,7 +21,17 @@ pub(crate) struct Chosen<'a> {
     pub(crate) not_retried: Vec<&'a Entry>,
 }
 
-impl Chosen<'_> {
+impl<'a> Chosen<'a> {
+    /// Adds files that have to be there, beyond the limits.
+    pub(crate) fn add(&mut self, files: impl IntoIterator<Item = &'a Entry>) {
+        let mut known: HashSet<&[u8]> = self.files.iter().map(|entry| &*entry.path).collect();
+        self.files
+            .extend(files.into_iter().filter(|entry| known.insert(&entry.path)));
+        self.too_large.retain(|entry| !known.contains(&*entry.path));
+        self.not_retried
+            .retain(|entry| !known.contains(&*entry.path));
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         self.files.iter().map(|entry| entry.size).sum()
     }
