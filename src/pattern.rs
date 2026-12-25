@@ -231,4 +231,14 @@ mod tests {
             assert!(path(written.trim_matches('\'')).matches(name), "{written}");
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn the_pattern_of_a_path_matches_it(name: Vec<u8>) {
+            let clean: Vec<u8> = name.into_iter().filter(|byte| !b"/\0".contains(byte)).collect();
+            proptest::prop_assume!(!clean.is_empty());
+            let pattern = of(&clean);
+            proptest::prop_assert!(path(&pattern).matches(&clean), "{pattern}");
+        }
+    }
 }

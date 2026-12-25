@@ -13,15 +13,17 @@ use crate::choose::{Chosen, First, Limits, sample};
 use crate::compare::{Live, compare};
 use crate::coverage::{coverage, never_restored};
 use crate::demand::{Demands, Selected};
+use crate::estimate::full_restore;
+use crate::gaps::{empty_roots, gaps, unproven};
 use crate::guard::Guard;
 use crate::live::{Search, above, roots};
 use crate::outdated::outdated;
 use crate::pattern::Pattern;
 use crate::record::{Key, Learned, Past, Record, file_key, path_key};
 use crate::remark::{Item, Remark};
-use crate::report::{FullRestore, Outcome, Report, RestoredReport, SnapshotReport};
+use crate::report::{Outcome, Report, RestoredReport, SnapshotReport};
 use crate::size::{Now, Size, held, shrunk};
-use crate::snapshot::{Entry, Kind, Listing, Series, Snapshot, nanoseconds};
+use crate::snapshot::{Entry, Listing, Series, Snapshot, nanoseconds};
 use crate::source::{Choice, Restored, Source, Tools};
 use crate::text;
 
@@ -795,160 +797,9 @@ fn same_host(one: &str, other: &str) -> bool {
     !one.is_empty() && first(one) == first(other)
 }
 
-/// What a remark is about, to know it again. Digits do not count, so that the
-/// dump of today is not another one than that of yesterday.
-fn gaps(remark: &Remark) -> Vec<Key> {
-    /// Another part of the same gap shows in every sample.
-    const BY_KIND: [&str; 3] = ["falls_behind", "live_unreadable", "never_restored"];
-    if !remark.is_told {
-        return Vec::new();
-    }
-    if remark.items.is_empty() || BY_KIND.contains(&remark.kind) {
-        return vec![path_key(remark.kind.as_bytes())];
-    }
-    let plain = |item: &Item| {
-        let name: String = item
-            .name
-            .split(|character: char| character.is_ascii_digit())
-            .collect();
-        path_key(format!("{} {name}", remark.kind).as_bytes())
-    };
-    remark.items.iter().map(plain).collect()
-}
-
-/// Paths that were backed up and hold no file: a disk that was not mounted, for
-/// example.
-fn empty_roots(snapshot: &Snapshot, listing: &Listing) -> Vec<Remark> {
-    if listing.all().0 == 0 {
-        return vec![Remark::new(
-            "no_files",
-            "the newest snapshot holds no file at all",
-        )];
-    }
-    let empty: Vec<Item> = snapshot
-        .roots
-        .iter()
-        .filter(|root| !root.is_empty())
-        .filter(|root| {
-            !listing.files().any(|entry| {
-                entry
-                    .path
-                    .strip_prefix(root.as_slice())
-                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
-            })
-        })
-        .map(|root| Item::new([b"/", root.as_slice()].concat()))
-        .collect();
-    if empty.is_empty() {
-        return Vec::new();
-    }
-    vec![Remark::about(
-        "empty_path",
-        "paths of the backup without a single file in the newest snapshot",
-        empty,
-    )]
-}
-
-fn unproven(listing: &Listing, chosen: &Chosen) -> Vec<Remark> {
-    let mut unproven = Vec::new();
-    let (files, bytes) = listing.all();
-    let left = files - chosen.files.len() as u64;
-    if left > 0 {
-        let left_bytes = bytes - chosen.bytes();
-        let message = format!(
-            "not restored this time: {}, {}",
-            text::count(left, "file", "files"),
-            text::size(left_bytes)
-        );
-        unproven.push(Remark::new("not_chosen", message).counted(left));
-    }
-    if !chosen.too_large.is_empty() {
-        let remark = Remark::about(
-            "too_large",
-            "of these, files larger than --max-size, which no run will restore",
-            chosen
-                .too_large
-                .iter()
-                .map(|entry| Item::new(&entry.path).with(text::size(entry.size))),
-        );
-        unproven.push(remark.told());
-    }
-    let (links, special) = (listing.count(Kind::Link), listing.count(Kind::Special));
-    if links + special > 0 {
-        let mut parts = Vec::new();
-        if links > 0 {
-            parts.push(text::count(links, "symbolic link", "symbolic links"));
-        }
-        if special > 0 {
-            parts.push(text::count(
-                special,
-                "device, pipe or socket",
-                "devices, pipes and sockets",
-            ));
-        }
-        let message = format!("not checked: {}", parts.join(", "));
-        unproven.push(Remark::new("not_files", message).counted(links + special));
-    }
-    unproven.push(Remark::new(
-        "metadata",
-        "not checked: owners, permissions, extended attributes and empty directories",
-    ));
-    unproven
-}
-
-/// How long it takes to restore everything. The time to read the list is the
-/// same for one file and for all, and the rest grows with the files or with the
-/// bytes, whichever is worse.
-fn full_restore(
-    took: Duration,
-    listed: Duration,
-    done: (u64, u64),
-    all: (u64, u64),
-) -> Option<FullRestore> {
-    let took = took.as_secs_f64();
-    if done == all {
-        return Some(FullRestore {
-            seconds: Duration::try_from_secs_f64(took.ceil()).ok()?.as_secs(),
-            measured: true,
-        });
-    }
-    if done.0 == 0 || done.1 == 0 {
-        return None;
-    }
-    let share = |all: u64, done: u64| {
-        Duration::from_secs(all).as_secs_f64() / Duration::from_secs(done).as_secs_f64()
-    };
-    let fixed = listed.as_secs_f64().min(took * 0.9);
-    // From an instant nothing can be told about hours.
-    if took - fixed < 1.0 && share(done.1, all.1) < 0.1 {
-        return None;
-    }
-    let whole = fixed + (took - fixed) * share(all.0, done.0).max(share(all.1, done.1));
-    Some(FullRestore {
-        seconds: Duration::try_from_secs_f64(whole.ceil()).ok()?.as_secs(),
-        measured: false,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_full_restore_is_estimated_from_enough_only() {
-        let seconds = Duration::from_secs;
-        let estimate = |took, listed, done, all| {
-            full_restore(seconds(took), seconds(listed), done, all)
-                .map(|full| (full.seconds, full.measured))
-        };
-        assert_eq!(estimate(7, 1, (5, 50), (5, 50)), Some((7, true)));
-        assert_eq!(estimate(12, 2, (10, 100), (100, 1000)), Some((102, false)));
-        // Many small files or few large ones: the worse of the two counts.
-        assert_eq!(estimate(12, 2, (10, 100), (20, 1000)), Some((102, false)));
-        assert_eq!(estimate(12, 2, (10, 100), (100, 200)), Some((102, false)));
-        assert_eq!(estimate(1, 1, (10, 100), (100, 10_000)), None);
-        assert_eq!(estimate(5, 1, (1, 0), (10, 100)), None);
-    }
 
     #[test]
     fn knows_this_machine_by_its_first_name() {

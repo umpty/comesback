@@ -658,4 +658,13 @@ mod tests {
         assert_eq!(glob("a*[b]?"), "a[*][[]b]?");
         assert_eq!(literal("a?"), "a[?]");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn any_line_and_name_is_read_without_a_panic(line: Vec<u8>, name: String, digits in "[0-9T:._é-]{0,30}") {
+            let _ = entry(&line);
+            series_name(&name);
+            series_name(&digits);
+        }
+    }
 }

@@ -127,7 +127,7 @@ It does not replace `restic check`, `borg check` or `kopia snapshot verify`, whi
 
 ### Speed
 
-A sample of 500 files out of 100,000 in a local restic repository takes 4.5 seconds, median of five runs on Linux with two processors of an Apple M4 Max. All but 0.9 seconds of it are restic. The first run with 1,000,000 files in a snapshot needs 310 MB of memory.
+A sample of 500 files out of 100,000 in a local restic repository takes 5.4 seconds, median of five runs on Linux with two processors of an Apple M4 Max. All but 0.9 seconds of it are restic. With 1,000,000 files in a snapshot it needs 310 MB of memory in the first run, and 400 MB when all of them are in the record.
 
 ## Configuration
 

@@ -403,7 +403,7 @@ impl Totals {
         );
         note(
             "come_and_go",
-            "live paths that are missing in a second snapshot and were made after it. Files that a program makes when it starts look like this, and so does a file that is always replaced and never backed up",
+            "live paths that are missing in a second snapshot and were made after it, as by a program that starts. A file that is always replaced and never backed up looks the same",
             self.come_and_go,
         );
         note(
