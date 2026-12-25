@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::children::{Children, Stop};
 use crate::compare::{Live, modified};
@@ -24,7 +24,6 @@ pub(crate) struct Missing {
 }
 
 /// Where to look and what to leave out.
-#[derive(Debug)]
 pub(crate) struct Search<'a> {
     pub(crate) live: &'a Live,
     /// The paths that were backed up, as in the list of files.
@@ -32,8 +31,8 @@ pub(crate) struct Search<'a> {
     pub(crate) listing: &'a Listing,
     /// What the user knows to be missing.
     pub(crate) expected: &'a [Pattern],
-    /// Directories that no backup is expected to hold, such as the repository.
-    pub(crate) ignored: &'a [PathBuf],
+    /// Paths that no backup is expected to hold, such as the repository.
+    pub(crate) is_ignored: &'a dyn Fn(&Path) -> bool,
 }
 
 /// Files below one path that is not in the snapshot.
@@ -116,16 +115,16 @@ impl Search<'_> {
                         continue;
                     }
                 };
-                if !metadata.is_dir() && !metadata.is_file() {
+                let path = entry.path();
+                if !metadata.is_dir() && !metadata.is_file() || (self.is_ignored)(&path) {
                     continue;
                 }
-                let path = entry.path();
                 let mut name = listed.clone();
                 if !name.is_empty() {
                     name.push(b'/');
                 }
                 name.extend_from_slice(entry.file_name().as_bytes());
-                if metadata.is_dir() && self.is_out_of_question(&path, &metadata, device, totals) {
+                if metadata.is_dir() && is_out_of_question(&path, &metadata, device, totals) {
                     continue;
                 }
                 let known = self.is_listed(&name);
@@ -155,23 +154,6 @@ impl Search<'_> {
                         .contains_key(lossy.replace('\u{fffd}', "?").as_bytes())
             }
         }
-    }
-
-    fn is_out_of_question(
-        &self,
-        path: &Path,
-        metadata: &Metadata,
-        device: u64,
-        totals: &mut Totals,
-    ) -> bool {
-        if self.ignored.iter().any(|ignored| ignored == path) {
-            return true;
-        }
-        if metadata.dev() != device && is_volatile(path) {
-            totals.volatile.push(text::path(path));
-            return true;
-        }
-        false
     }
 
     /// Looks at one path that is not in the snapshot, and at everything below.
@@ -214,12 +196,15 @@ impl Search<'_> {
                     let Ok(metadata) = entry.metadata() else {
                         continue;
                     };
+                    if (self.is_ignored)(&entry.path()) {
+                        continue;
+                    }
                     let mut name = name.clone();
                     name.push(b'/');
                     name.extend_from_slice(entry.file_name().as_bytes());
                     let is_new = is_new || born_after(&entry.path(), self.live.since);
                     if metadata.is_dir() {
-                        if !self.is_out_of_question(&entry.path(), &metadata, device, totals) {
+                        if !is_out_of_question(&entry.path(), &metadata, device, totals) {
                             pending.push((entry.path(), name, is_new, metadata.dev()));
                         }
                     } else if metadata.is_file() {
@@ -250,6 +235,15 @@ impl Search<'_> {
         }
         Ok(())
     }
+}
+
+/// Skips file systems in memory, and says so.
+fn is_out_of_question(path: &Path, metadata: &Metadata, device: u64, totals: &mut Totals) -> bool {
+    if metadata.dev() != device && is_volatile(path) {
+        totals.volatile.push(text::path(path));
+        return true;
+    }
+    false
 }
 
 impl Group {
@@ -431,19 +425,23 @@ fn is_volatile(path: &Path) -> bool {
     })
 }
 
-/// The paths to search: what the tool says was backed up, or the topmost paths
-/// of the list.
-pub(crate) fn roots(told: &[Vec<u8>], listing: &Listing) -> Vec<Vec<u8>> {
+/// The paths to search: what the tool says was backed up, or the topmost
+/// directories of the list. Those are returned as a guess, because nobody can
+/// tell what else should be next to them.
+pub(crate) fn roots(told: &[Vec<u8>], listing: &Listing) -> (Vec<Vec<u8>>, bool) {
     if !told.is_empty() {
-        return told.to_vec();
+        return (told.to_vec(), false);
     }
-    listing
-        .topmost()
-        .into_iter()
-        .filter(|path| {
-            listing
-                .get(path)
-                .is_some_and(|entry| entry.kind == Kind::Directory)
-        })
-        .collect()
+    if listing.has_top {
+        return (vec![Vec::new()], false);
+    }
+    let is_directory = |path: &Vec<u8>| {
+        listing
+            .get(path)
+            .is_some_and(|entry| entry.kind == Kind::Directory)
+    };
+    (
+        listing.topmost().into_iter().filter(is_directory).collect(),
+        true,
+    )
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod archives;
 mod borg;
 mod common;
 mod help;

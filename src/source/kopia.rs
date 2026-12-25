@@ -389,8 +389,8 @@ impl Source for Kopia {
         Cow::Borrowed(restored)
     }
 
-    fn location(&self) -> Option<&Path> {
-        self.local.as_deref()
+    fn is_repository(&self, path: &Path) -> bool {
+        self.local.as_deref() == Some(path)
     }
 }
 

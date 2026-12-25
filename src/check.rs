@@ -392,6 +392,8 @@ impl Check<'_> {
             .iter()
             .map(|entry| path_key(&entry.path))
             .collect();
+        // What came back once and does not now is as if it never did.
+        learned.outdated = compared.bad.iter().map(|entry| file_key(entry)).collect();
         report.problems.extend(compared.problems);
         if !compared.doubtful.is_empty() {
             report.not_proven.push(Remark::about(
@@ -426,6 +428,16 @@ impl Check<'_> {
                 "no restored file still has its live file, so nothing was compared byte by byte",
             ));
         }
+        let unproven = compared.changed + compared.gone + compared.alone;
+        if unproven > 0 && !self.source.has_checksums() {
+            let message = format!(
+                "restored files with nothing to tell whether they are right, because {} has no checksums: {unproven}",
+                self.tool
+            );
+            report
+                .not_proven
+                .push(Remark::new("no_checksums", message).counted(unproven));
+        }
         report.restored = Some(RestoredReport {
             files: compared.good.len() as u64,
             bytes: compared.good.iter().map(|entry| entry.size).sum(),
@@ -453,14 +465,22 @@ impl Check<'_> {
             ));
             return Ok(());
         }
-        let ignored = [self.source.location(), Some(self.guard.root())];
-        let ignored: Vec<PathBuf> = ignored.into_iter().flatten().map(Path::to_owned).collect();
+        let own = self.guard.root();
+        let is_ignored = |path: &Path| path == own || self.source.is_repository(path);
+        let (roots, is_guess) = roots(&snapshot.roots, listing);
+        if is_guess {
+            report.not_proven.push(Remark::about(
+                "searched_below",
+                "the snapshot does not say what was to be in it. Missing files were searched only below",
+                roots.iter().map(|root| text::escape(root)),
+            ));
+        }
         let search = Search {
             live,
-            roots: &roots(&snapshot.roots, listing),
+            roots: &roots,
             listing,
             expected: &self.options.expect_missing,
-            ignored: &ignored,
+            is_ignored: &is_ignored,
         };
         let missing = search.run(self.children)?;
         report.problems.extend(missing.problems);

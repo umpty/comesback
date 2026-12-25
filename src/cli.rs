@@ -24,8 +24,10 @@ use crate::record::{self, Record};
 use crate::report::{Outcome, Report};
 use crate::source::Source;
 use crate::source::borg::Borg;
+use crate::source::directory::Directory;
 use crate::source::kopia::Kopia;
 use crate::source::restic::Restic;
+use crate::source::tar::Tar;
 use crate::text;
 
 const FAILED: u8 = 1;
@@ -89,6 +91,8 @@ enum Tool {
     Restic,
     Borg,
     Kopia,
+    Tar,
+    Directory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -410,6 +414,8 @@ fn open(arguments: &CheckArguments) -> Result<Box<dyn Source>, Stop> {
         Tool::Restic => Box::new(Restic::new(repository)?),
         Tool::Borg => Box::new(Borg::new(repository)?),
         Tool::Kopia => Box::new(Kopia::new(repository)?),
+        Tool::Tar => Box::new(Tar::new(repository)?),
+        Tool::Directory => Box::new(Directory::new(repository)?),
     })
 }
 
@@ -418,6 +424,8 @@ fn tool_name(tool: Tool) -> &'static str {
         Tool::Restic => "restic",
         Tool::Borg => "borg",
         Tool::Kopia => "kopia",
+        Tool::Tar => "tar",
+        Tool::Directory => "directory",
     }
 }
 

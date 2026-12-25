@@ -12,8 +12,11 @@ use crate::remark::Remark;
 use crate::snapshot::{Entry, Listing, Series, Snapshot};
 
 pub(crate) mod borg;
+pub(crate) mod directory;
 pub(crate) mod kopia;
+mod newest;
 pub(crate) mod restic;
+pub(crate) mod tar;
 
 /// What every call to a backup program needs.
 #[derive(Debug)]
@@ -78,6 +81,12 @@ pub(crate) trait Source {
     /// UTF-8 and the program cannot say so.
     fn listed_name<'a>(&self, restored: &'a [u8]) -> Cow<'a, [u8]>;
 
-    /// A directory of this machine that holds the repository.
-    fn location(&self) -> Option<&Path>;
+    /// Whether a path of this machine is the repository itself, which no backup
+    /// is expected to hold.
+    fn is_repository(&self, path: &Path) -> bool;
+
+    /// Whether damage would show without anything to compare with.
+    fn has_checksums(&self) -> bool {
+        true
+    }
 }

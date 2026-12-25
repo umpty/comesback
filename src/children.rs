@@ -221,7 +221,7 @@ impl Children {
         &self,
         call: &Call,
         input: Option<&mut (dyn Read + Send)>,
-        read: impl FnOnce(&mut dyn BufRead) -> io::Result<()>,
+        read: impl FnOnce(&mut (dyn BufRead + Send)) -> io::Result<()>,
     ) -> Result<Finished, Stop> {
         let name = call
             .program
