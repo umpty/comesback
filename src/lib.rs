@@ -12,6 +12,8 @@ mod compressed;
 mod coverage;
 mod database;
 mod demand;
+mod estimate;
+mod gaps;
 mod guard;
 mod history;
 mod live;

@@ -478,4 +478,15 @@ pub(crate) mod tests {
         let listing = Listing::new(raw, Twice::Unclear("?"));
         assert_eq!((listing.problems.len(), listing.all().0), (0, 2));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn no_path_leads_outside(paths: Vec<Vec<u8>>) {
+            let raw = paths.iter().map(|path| Entry { path: path.as_slice().into(), ..entry("", Kind::File, 1) });
+            for entry in Listing::new(raw, Twice::Refuse).entries {
+                let mut names = entry.path.split(|byte| *byte == b'/');
+                proptest::prop_assert!(names.all(|name| !name.is_empty() && name != b"." && name != b".."));
+            }
+        }
+    }
 }

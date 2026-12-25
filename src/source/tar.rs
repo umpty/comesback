@@ -370,4 +370,15 @@ mod tests {
         }
         assert_eq!(names(&[0; 10240]).unwrap(), 0);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn damage_anywhere_is_no_panic(position in 0_usize..3072, byte: u8, end in 0_usize..3072) {
+            let mut bytes = archive(&[("one", b"text"), ("two", &[7; 600])]);
+            let position = position % bytes.len();
+            bytes[position] = byte;
+            let _ = names(&bytes);
+            let _ = names(&bytes[..end.min(bytes.len())]);
+        }
+    }
 }

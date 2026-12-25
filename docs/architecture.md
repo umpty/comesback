@@ -12,6 +12,8 @@ The program is started by a person, cron or systemd. It starts the backup progra
 | `check` | The order of one check, for one series after the other | all below |
 | `source` | One module per backup program: list snapshots, list files, restore | `children`, `snapshot` |
 | `snapshot` | Snapshots, series, lists of files, and refusing paths that lead outside | `remark` |
+| `estimate`, `gaps` | How long a full restore takes, and what a snapshot leaves open | `snapshot` |
+| `outdated` | Files of which the backup keeps an old version | `compare`, `record` |
 | `choose`, `coverage` | Which files are restored this time, and what all runs restored | `snapshot`, `record` |
 | `compare` | Restored files against the list and the live files | `source`, `tree` |
 | `live` | Live files that should be in the snapshot and are not | `snapshot`, `pattern` |
@@ -98,4 +100,4 @@ Linux and macOS. The reference machine is an Apple M4 Max with an internal disk.
 |---|---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` | 1 ms |
 | What a sample of 500 of 100,000 files takes on top of the time restic needs | under 5 s | `benches/budgets.rs` | 0.9 s |
-| Memory with 1,000,000 files in a snapshot | under 600 MB | `benches/budgets.rs` | 310 MB |
+| Memory with 1,000,000 files in a snapshot | under 600 MB | `benches/budgets.rs` for the first run. By hand with all of them in the record | 310 MB, and 400 MB |

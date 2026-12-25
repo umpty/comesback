@@ -516,4 +516,11 @@ mod tests {
             Some("Fatal: a".into())
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn any_message_is_read_without_a_panic(line: String) {
+            let _ = (plain(&line), failed_item(&line));
+        }
+    }
 }

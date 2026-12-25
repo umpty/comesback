@@ -600,4 +600,12 @@ mod tests {
         assert!((share_of_work(&seconds(&[1, 1, 6])) - 0.625).abs() < 0.001);
         assert!(share_of_work(&[]).abs() < 0.001);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn any_line_is_read_without_a_panic(line: Vec<u8>, spaces in "[ -~]{0,80}") {
+            let _ = entry(&line, b"root");
+            let _ = entry(spaces.as_bytes(), b"");
+        }
+    }
 }

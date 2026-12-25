@@ -292,4 +292,12 @@ mod tests {
             assert!(parse_duration(wrong).is_err(), "{wrong}");
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn nothing_reaches_a_terminal_unescaped(name: Vec<u8>, text: String) {
+            proptest::prop_assert!(!escape(&name).chars().any(is_unsafe));
+            proptest::prop_assert!(!message(&text).chars().any(is_unsafe));
+        }
+    }
 }
