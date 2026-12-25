@@ -4,8 +4,6 @@
 
 Proves that a restic, BorgBackup, Kopia or tar backup can be restored, by restoring it every night and checking the result.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
