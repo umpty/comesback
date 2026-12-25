@@ -1,0 +1,425 @@
+//! Live files that should be in the snapshot and are not.
+
+use std::collections::HashSet;
+use std::fs::{self, Metadata};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::children::{Children, Stop};
+use crate::compare::{Live, modified};
+use crate::pattern::{Pattern, quoted};
+use crate::remark::Remark;
+use crate::snapshot::{Kind, Listing, parents};
+use crate::text;
+
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// What the live files say about the snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct Missing {
+    pub(crate) problems: Vec<Remark>,
+    pub(crate) notes: Vec<Remark>,
+}
+
+/// Where to look and what to leave out.
+#[derive(Debug)]
+pub(crate) struct Search<'a> {
+    pub(crate) live: &'a Live,
+    /// The paths that were backed up, as in the list of files.
+    pub(crate) roots: &'a [Vec<u8>],
+    pub(crate) listing: &'a Listing,
+    /// What the user knows to be missing.
+    pub(crate) expected: &'a [Pattern],
+    /// Directories that no backup is expected to hold, such as the repository.
+    pub(crate) ignored: &'a [PathBuf],
+}
+
+/// Files below one path that is not in the snapshot.
+#[derive(Debug, Default)]
+struct Group {
+    /// Files that were surely there when the snapshot was made.
+    old: u64,
+    /// Files that were there, or were moved or changed since.
+    unclear: u64,
+    new: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct Totals {
+    old: Vec<String>,
+    unclear: Vec<String>,
+    new: u64,
+    expected: u64,
+    caches: Vec<String>,
+    unreadable: Vec<String>,
+    volatile: Vec<String>,
+}
+
+impl Search<'_> {
+    /// Walks the live files of every path that was backed up.
+    pub(crate) fn run(&self, children: &Children) -> Result<Missing, Stop> {
+        let mut totals = Totals::default();
+        let mut seen = HashSet::new();
+        let filled: HashSet<&[u8]> = self
+            .listing
+            .entries
+            .iter()
+            .filter_map(|entry| parents(&entry.path).next())
+            .collect();
+        for root in self.roots {
+            let path = self.live.root.join(std::ffi::OsStr::from_bytes(root));
+            // A path that was given to the backup may be a link, as /home is on
+            // some systems. Links below it are not followed.
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() && seen.insert((metadata.dev(), metadata.ino())) {
+                self.directory(&path, root, metadata.dev(), &filled, &mut totals, children)?;
+            }
+        }
+        Ok(totals.in_words())
+    }
+
+    fn directory(
+        &self,
+        root: &Path,
+        listed: &[u8],
+        device: u64,
+        filled: &HashSet<&[u8]>,
+        totals: &mut Totals,
+        children: &Children,
+    ) -> Result<(), Stop> {
+        let mut pending = vec![(root.to_owned(), listed.to_vec(), device)];
+        while let Some((directory, listed, device)) = pending.pop() {
+            children.go_on()?;
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    totals
+                        .unreadable
+                        .push(format!("{}: {error}", text::path(&directory)));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let found = entry.and_then(|entry| Ok((entry.metadata()?, entry)));
+                let (metadata, entry) = match found {
+                    Ok(found) => found,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        totals
+                            .unreadable
+                            .push(format!("{}: {error}", text::path(&directory)));
+                        continue;
+                    }
+                };
+                if !metadata.is_dir() && !metadata.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let mut name = listed.clone();
+                if !name.is_empty() {
+                    name.push(b'/');
+                }
+                name.extend_from_slice(entry.file_name().as_bytes());
+                if metadata.is_dir() && self.is_out_of_question(&path, &metadata, device, totals) {
+                    continue;
+                }
+                let known = self.is_listed(&name);
+                // A directory that is empty in the snapshot stands for all that is
+                // missing in it: a disk that was not mounted, for example.
+                if known && metadata.is_dir() && filled.contains(&*name) {
+                    pending.push((path, name, metadata.dev()));
+                } else if !known || metadata.is_dir() {
+                    self.missing(&path, &name, &metadata, totals, children)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_listed(&self, name: &[u8]) -> bool {
+        if self.listing.positions.contains_key(name) {
+            return true;
+        }
+        match String::from_utf8_lossy(name) {
+            std::borrow::Cow::Borrowed(_) => false,
+            std::borrow::Cow::Owned(lossy) => {
+                self.listing.positions.contains_key(lossy.as_bytes())
+                    || self
+                        .listing
+                        .positions
+                        .contains_key(lossy.replace('\u{fffd}', "?").as_bytes())
+            }
+        }
+    }
+
+    fn is_out_of_question(
+        &self,
+        path: &Path,
+        metadata: &Metadata,
+        device: u64,
+        totals: &mut Totals,
+    ) -> bool {
+        if self.ignored.iter().any(|ignored| ignored == path) {
+            return true;
+        }
+        if metadata.dev() != device && is_volatile(path) {
+            totals.volatile.push(text::path(path));
+            return true;
+        }
+        false
+    }
+
+    /// Looks at one path that is not in the snapshot, and at everything below.
+    fn missing(
+        &self,
+        path: &Path,
+        name: &[u8],
+        metadata: &Metadata,
+        totals: &mut Totals,
+        children: &Children,
+    ) -> Result<(), Stop> {
+        let mut group = Group::default();
+        let mut expected = 0;
+        let is_new = !self.is_listed(name) && born_after(metadata, self.live.since);
+        let covered = |name: &[u8]| self.expected.iter().any(|pattern| pattern.covers(name));
+        if metadata.is_file() {
+            if covered(name) {
+                totals.expected += 1;
+                return Ok(());
+            }
+            group.add(metadata, self.live.since, is_new);
+        } else {
+            let mut pending = vec![(path.to_owned(), name.to_vec(), is_new, metadata.dev())];
+            while let Some((directory, name, is_new, device)) = pending.pop() {
+                children.go_on()?;
+                if !covered(&name) && is_cache(&directory) {
+                    totals.caches.push(text::path(&directory));
+                    continue;
+                }
+                let entries = match fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        totals
+                            .unreadable
+                            .push(format!("{}: {error}", text::path(&directory)));
+                        continue;
+                    }
+                };
+                for entry in entries.flatten() {
+                    let Ok(metadata) = entry.metadata() else {
+                        continue;
+                    };
+                    let mut name = name.clone();
+                    name.push(b'/');
+                    name.extend_from_slice(entry.file_name().as_bytes());
+                    let is_new = is_new || born_after(&metadata, self.live.since);
+                    if metadata.is_dir() {
+                        if !self.is_out_of_question(&entry.path(), &metadata, device, totals) {
+                            pending.push((entry.path(), name, is_new, metadata.dev()));
+                        }
+                    } else if metadata.is_file() {
+                        if covered(&name) {
+                            expected += 1;
+                        } else {
+                            group.add(&metadata, self.live.since, is_new);
+                        }
+                    }
+                }
+            }
+        }
+        totals.expected += expected;
+        totals.new += group.new;
+        let count = group.old + group.unclear;
+        if count > 0 {
+            let what = text::count(count, "file", "files");
+            let line = format!(
+                "{}  ({what}, {})",
+                quoted(path.as_os_str().as_bytes()),
+                text::size(group.bytes)
+            );
+            if group.old > 0 {
+                totals.old.push(line);
+            } else {
+                totals.unclear.push(line);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Group {
+    fn add(&mut self, metadata: &Metadata, since: i64, is_new: bool) {
+        if is_new {
+            self.new += 1;
+            return;
+        }
+        self.bytes += metadata.len();
+        if modified(metadata) < since && changed(metadata) < since {
+            self.old += 1;
+        } else {
+            self.unclear += 1;
+        }
+    }
+}
+
+impl Totals {
+    fn in_words(mut self) -> Missing {
+        for list in [
+            &mut self.old,
+            &mut self.unclear,
+            &mut self.caches,
+            &mut self.unreadable,
+            &mut self.volatile,
+        ] {
+            list.sort();
+        }
+        let mut missing = Missing::default();
+        if !self.old.is_empty() {
+            missing.problems.push(Remark::about(
+                "not_in_snapshot",
+                "live paths that are older than the snapshot and not in it. --expect-missing PATH accepts one",
+                self.old,
+            ));
+        }
+        let mut note = |kind, message: &str, lines: Vec<String>| {
+            if !lines.is_empty() {
+                missing.notes.push(Remark::about(kind, message, lines));
+            }
+        };
+        note(
+            "moved",
+            "live paths that are not in the snapshot, and were moved or changed since",
+            self.unclear,
+        );
+        note(
+            "caches",
+            "directories that are marked as a cache and not in the snapshot",
+            self.caches,
+        );
+        note(
+            "live_unreadable",
+            "live directories that could not be searched for missing files",
+            self.unreadable,
+        );
+        note(
+            "volatile",
+            "file systems in memory, not searched for missing files",
+            self.volatile,
+        );
+        if self.new > 0 {
+            missing.notes.push(
+                Remark::new(
+                    "new",
+                    format!("live files that are newer than the snapshot: {}", self.new),
+                )
+                .counted(self.new),
+            );
+        }
+        if self.expected > 0 {
+            missing.notes.push(
+                Remark::new(
+                    "expected",
+                    format!(
+                        "live files not in the snapshot, as --expect-missing says: {}",
+                        self.expected
+                    ),
+                )
+                .counted(self.expected),
+            );
+        }
+        missing
+    }
+}
+
+fn changed(metadata: &Metadata) -> i64 {
+    metadata
+        .ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(metadata.ctime_nsec())
+}
+
+/// Whether something was made after a time. Unknown on file systems that do not
+/// store it, and then the answer is no.
+fn born_after(metadata: &Metadata, time: i64) -> bool {
+    metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .and_then(|created| i64::try_from(created.as_nanos()).ok())
+        .is_some_and(|created| created >= time)
+}
+
+fn is_cache(directory: &Path) -> bool {
+    use std::io::Read;
+    let tag = directory.join(CACHE_TAG);
+    if !tag
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return false;
+    }
+    let mut start = vec![0; CACHE_SIGNATURE.len()];
+    fs::File::open(tag)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok()
+        && start == CACHE_SIGNATURE
+}
+
+/// File systems whose files are gone after a restart, such as /proc and /run.
+#[cfg(target_os = "linux")]
+fn is_volatile(path: &Path) -> bool {
+    const PROC: i128 = 0x9fa0;
+    const SYSFS: i128 = 0x6265_6572;
+    const DEBUGFS: i128 = 0x6462_6720;
+    const TRACEFS: i128 = 0x7472_6163;
+    const SECURITYFS: i128 = 0x7363_6673;
+    const CONFIGFS: i128 = 0x6265_6570;
+    const CGROUP: i128 = 0x0027_e0eb;
+    const CGROUP2: i128 = 0x6367_7270;
+    const BINFMT: i128 = 0x4249_4e4d;
+    const DEVPTS: i128 = 0x1cd1;
+    const NSFS: i128 = 0x6e73_6673;
+    const FUSECTL: i128 = 0x6573_5543;
+    const TMPFS: i128 = 0x0102_1994;
+    const ALL: [i128; 13] = [
+        PROC, SYSFS, DEBUGFS, TRACEFS, SECURITYFS, CONFIGFS, CGROUP, CGROUP2, BINFMT, DEVPTS, NSFS,
+        FUSECTL, TMPFS,
+    ];
+    rustix::fs::statfs(path).is_ok_and(|found| ALL.contains(&i128::from(found.f_type)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_volatile(path: &Path) -> bool {
+    rustix::fs::statfs(path).is_ok_and(|found| {
+        let name = found
+            .f_fstypename
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .map(|byte| byte.cast_unsigned());
+        let name: Vec<u8> = name.collect();
+        name == b"devfs" || name == b"autofs"
+    })
+}
+
+/// The paths to search: what the tool says was backed up, or the topmost paths
+/// of the list.
+pub(crate) fn roots(told: &[Vec<u8>], listing: &Listing) -> Vec<Vec<u8>> {
+    if !told.is_empty() {
+        return told.to_vec();
+    }
+    listing
+        .topmost()
+        .into_iter()
+        .filter(|path| {
+            listing
+                .get(path)
+                .is_some_and(|entry| entry.kind == Kind::Directory)
+        })
+        .collect()
+}

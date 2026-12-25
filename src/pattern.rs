@@ -1,0 +1,206 @@
+//! Patterns for paths and for names of series.
+
+use crate::text;
+
+/// A pattern over paths. `*` and `?` stay within one name, `**` crosses
+/// directories, and `\` takes the next character literally. A pattern that
+/// matches a directory covers everything in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pattern {
+    parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Byte(u8),
+    /// One character other than a slash.
+    One,
+    /// Any number of characters other than a slash.
+    Name,
+    /// Any number of characters.
+    Any,
+}
+
+impl Pattern {
+    /// Reads a pattern for paths. A slash at the start or the end means nothing.
+    pub(crate) fn path(written: &str) -> Result<Self, String> {
+        let inner = written.trim_start_matches('/');
+        let inner = inner.trim_end_matches('/');
+        if inner.is_empty() {
+            return Err(format!("'{}' matches no path", text::message(written)));
+        }
+        let mut parts = Vec::new();
+        let mut bytes = inner.bytes().peekable();
+        while let Some(byte) = bytes.next() {
+            parts.push(match byte {
+                b'\\' => Part::Byte(
+                    bytes
+                        .next()
+                        .ok_or("a pattern cannot end with a backslash")?,
+                ),
+                b'?' => Part::One,
+                b'*' if bytes.peek() == Some(&b'*') => {
+                    bytes.next();
+                    if bytes.peek() == Some(&b'/')
+                        && parts.last().is_none_or(|part| *part == Part::Byte(b'/'))
+                    {
+                        bytes.next();
+                    }
+                    Part::Any
+                }
+                b'*' => Part::Name,
+                byte => Part::Byte(byte),
+            });
+        }
+        Ok(Self { parts })
+    }
+
+    /// Reads a pattern for names of series, where `*` matches anything.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the parser of an option returns a result"
+    )]
+    pub(crate) fn series(written: &str) -> Result<Self, String> {
+        let parts = written
+            .bytes()
+            .map(|byte| {
+                if byte == b'*' {
+                    Part::Any
+                } else {
+                    Part::Byte(byte)
+                }
+            })
+            .collect();
+        Ok(Self { parts })
+    }
+
+    /// Whether the whole text matches.
+    pub(crate) fn matches(&self, text: &[u8]) -> bool {
+        self.lengths(text).last() == Some(&true)
+    }
+
+    /// Whether the path or a directory above it matches.
+    pub(crate) fn covers(&self, path: &[u8]) -> bool {
+        let lengths = self.lengths(path);
+        lengths.last() == Some(&true)
+            || path
+                .iter()
+                .zip(&lengths)
+                .any(|(byte, matched)| *byte == b'/' && *matched)
+    }
+
+    /// For every length, whether that much of the text matches.
+    fn lengths(&self, text: &[u8]) -> Vec<bool> {
+        let mut reached = vec![false; text.len() + 1];
+        reached[0] = true;
+        for part in &self.parts {
+            let mut before = reached[0];
+            let mut open = before;
+            reached[0] = before && matches!(part, Part::Name | Part::Any);
+            for (index, byte) in text.iter().enumerate() {
+                let here = reached[index + 1];
+                reached[index + 1] = match part {
+                    Part::Byte(wanted) => before && byte == wanted,
+                    Part::One => {
+                        before && *byte != b'/' && !is_continuation(*byte)
+                            || reached[index] && is_continuation(*byte)
+                    }
+                    Part::Name => {
+                        open = open && *byte != b'/' || here;
+                        open
+                    }
+                    Part::Any => {
+                        open |= here;
+                        open
+                    }
+                };
+                before = here;
+            }
+        }
+        reached
+    }
+}
+
+fn is_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
+}
+
+/// Writes a path as a pattern that matches exactly it, ready to be pasted into
+/// a shell.
+pub(crate) fn quoted(path: &[u8]) -> String {
+    let mut pattern = String::new();
+    for character in text::escape(path).chars() {
+        if matches!(character, '*' | '?') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    let plain = pattern
+        .chars()
+        .all(|character| character.is_alphanumeric() || "/._-+,:@%".contains(character));
+    if plain {
+        pattern
+    } else {
+        format!("'{}'", pattern.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(pattern: &str) -> Pattern {
+        Pattern::path(pattern).unwrap()
+    }
+
+    #[test]
+    fn stars_stay_within_a_name() {
+        assert!(path("/srv/*.dump").matches(b"srv/a.dump"));
+        assert!(!path("srv/*.dump").matches(b"srv/b/a.dump"));
+        assert!(path("srv/**/*.dump").matches(b"srv/b/c/a.dump"));
+        assert!(path("srv/**/*.dump").matches(b"srv/a.dump"));
+        assert!(path("**/*.iso").matches(b"a.iso"));
+        assert!(path("a?c").matches(b"abc"));
+        assert!(path("a?c").matches("aéc".as_bytes()));
+        assert!(!path("a?c").matches(b"a/c"));
+        assert!(!path("a?c").matches(b"ac"));
+        assert!(path(r"a\*").matches(b"a*"));
+        assert!(!path(r"a\*").matches(b"ab"));
+        assert!(path("a*b*c").matches(b"a1b2b3c"));
+        assert!(!path("a*b*c").matches(b"a1b2b3"));
+    }
+
+    #[test]
+    fn a_directory_covers_what_is_in_it() {
+        let pattern = path("/home/*/.cache/");
+        assert!(pattern.covers(b"home/ann/.cache"));
+        assert!(pattern.covers(b"home/ann/.cache/a/b"));
+        assert!(!pattern.covers(b"home/ann/.cached/a"));
+        assert!(!pattern.covers(b"home/ann"));
+    }
+
+    #[test]
+    fn refuses_patterns_that_match_nothing() {
+        assert!(Pattern::path("").is_err());
+        assert!(Pattern::path("//").is_err());
+        assert!(Pattern::path("a\\").is_err());
+    }
+
+    #[test]
+    fn a_series_star_matches_anything() {
+        let pattern = Pattern::series("web*:/home*").unwrap();
+        assert!(pattern.matches(b"web1:/home/ann"));
+        assert!(!pattern.matches(b"db:/home"));
+    }
+
+    #[test]
+    fn quoted_paths_match_themselves() {
+        assert_eq!(quoted(b"/srv/data"), "/srv/data");
+        assert_eq!(quoted(b"/srv/my *files"), r"'/srv/my \*files'");
+        assert_eq!(quoted(b"/it's"), r"'/it'\''s'");
+        for name in [&b"srv/my *files?"[..], b"srv/back\\slash"] {
+            let written = quoted(name);
+            assert!(path(written.trim_matches('\'')).matches(name), "{written}");
+        }
+    }
+}
