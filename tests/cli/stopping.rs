@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -23,8 +24,8 @@ fn hang() -> Hanging {
 case "$*" in
   version) echo "restic 0.20.0" ;;
   *snapshots) echo '[{"id":"0123456789","time":"2020-01-01T00:00:00Z","hostname":"h","paths":["/a"]}]' ;;
-  *ls*) echo '{"path":"/a/f","type":"file","size":1}' ;;
-  *restore*)
+  *" ls "*) echo '{"path":"/a/f","type":"file","size":1}' ;;
+  *" restore "*)
     while [ "$1" != --target ]; do shift; done
     mkdir -p "$2/a/locked"
     echo private > "$2/a/f"
@@ -35,7 +36,7 @@ case "$*" in
 esac
 "#,
     );
-    let child = place
+    let mut child = place
         .scripted(&["restic", "/nowhere", "--no-live"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -43,6 +44,8 @@ esac
         .expect("it starts");
     let tool = place.path("home/tool");
     let tool = until("the restore starts", || {
+        let ended = child.try_wait().expect("our own child").is_some();
+        assert!(!ended, "it ended early: {}", said(&mut child));
         fs::read_to_string(&tool)
             .ok()
             .filter(|pid| pid.ends_with('\n'))
@@ -61,6 +64,12 @@ esac
         place,
         child,
     }
+}
+
+fn said(child: &mut Child) -> String {
+    let output = child.stdout.take().expect("it is piped");
+    let errors = child.stderr.take().expect("it is piped");
+    std::io::read_to_string(output.chain(errors)).expect("UTF-8")
 }
 
 fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
